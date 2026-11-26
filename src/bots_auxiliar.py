@@ -500,7 +500,7 @@ class Bots_aux():
             'https://www.googleapis.com/auth/drive'
         ]))
 
-        df = df.drop(columns=['ProjetoText.1'])
+        df = df.drop(columns=['ProjetoText.1','StatusFlutuante'])
 
         pandas_gbq.to_gbq(
             df, 
