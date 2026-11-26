@@ -484,7 +484,14 @@ class Bots_aux():
             )
         
     def salvar_reservas(self):
-        df = pd.read_csv(os.path.join(self.PATH, 'downloads/reservas.csv'), encoding='ISO-8859-1', sep=';', thousands='.', decimal=',', low_memory=False)
+        caminho_csv = os.path.join(self.PATH, 'downloads/reservas.csv')
+
+        # Centro e Depósito como texto, para manter zeros à esquerda (ex.: 0610)
+        cabecalho = pd.read_csv(caminho_csv, encoding='ISO-8859-1', sep=';', nrows=0).columns
+        colunas_texto = [c for c in cabecalho if c.strip().lower() in ('Centro', 'Deposito')]
+
+        df = pd.read_csv(caminho_csv, encoding='ISO-8859-1', sep=';', thousands='.', decimal=',', low_memory=False,
+                         dtype={c: str for c in colunas_texto})
 
         credencial = service_account.Credentials.from_service_account_file(os.path.join(os.getcwd(), f'assets/auth_google/{self.cred_path}'))
         client = authorize(credencial.with_scopes([
@@ -500,5 +507,6 @@ class Bots_aux():
             destination_table='orcamentos.reservas', 
             project_id='famous-archway-473912-d9', 
             if_exists='replace',  # Substitui a tabela inteira
-            credentials=credencial
+            credentials=credencial,
+            table_schema=[{'name': c, 'type': 'STRING'} for c in colunas_texto]
         )
