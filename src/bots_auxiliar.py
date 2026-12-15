@@ -6,6 +6,7 @@ from google.oauth2 import service_account
 
 import os
 from src.geoex import Geoex
+from src.geoex_relatorio_id import id_relatorio_reservas, periodo_movel
 from src.bots_ccm import Bots
 
 import smtplib
@@ -483,6 +484,30 @@ class Bots_aux():
                 '''
             )
         
+    def relatorio_reservas_v2(self):
+        """Versão de teste: gera o id do relatório pelo código, com período móvel,
+        em vez de ler o id fixo da planilha. Salva em downloads/reservas_v2.csv."""
+        inicio, fim = periodo_movel()
+        print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
+        id_reservas = id_relatorio_reservas(inicio, fim)
+
+        download = self.geoex.baixar_relatorio(id_reservas, 'reservas_v2', 'downloads')
+
+        if not download['sucess']:
+            print(download)
+            raise Exception(
+                f'''
+                Falha ao baixar csv.
+                Statuscode: { download['status_code'] }
+                Message: { download['data'] }
+                '''
+            )
+
+        df = pd.read_csv(os.path.join(self.PATH, 'downloads/reservas_v2.csv'), encoding='ISO-8859-1', sep=';', low_memory=False)
+        print(f'Download concluído: {len(df)} linhas, {df.shape[1]} colunas.')
+        if df.empty:
+            raise Exception('O relatório veio vazio.')
+
     def salvar_reservas(self):
         caminho_csv = os.path.join(self.PATH, 'downloads/reservas.csv')
 
