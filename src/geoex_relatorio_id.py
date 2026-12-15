@@ -4,7 +4,7 @@ O Geoex codifica a configuração do relatório assim: JSON -> troca de caracter
 Aqui só trocamos os trechos que variam (datas), mantendo o resto do modelo copiado do site.
 """
 import base64
-from datetime import date
+from datetime import date, timedelta
 
 # Troca de caracteres usada pelo Geoex (só os necessários para datas e projetos)
 CIFRA = {'0': 'n', '1': 'D', '2': ']', '3': '|', '4': 'o', '5': 'W',
@@ -53,15 +53,13 @@ def id_relatorio_reservas(inicio, fim):
     return base64.b64encode(texto.encode('utf-8')).decode()
 
 
-def periodo_movel(hoje=None, meses_antes=4, meses_depois=2):
-    """Do 1º dia de (mês atual - meses_antes) ao último dia de (mês atual + meses_depois).
-    Em dez/2026, com o padrão, dá 01/08/2026 a 28/02/2027 (o mesmo do modelo)."""
+def periodo_relatorio(hoje=None, meses_antes=4, dias_depois=1):
+    """De (hoje - meses_antes meses) até (hoje + dias_depois dias).
+    Ex.: em 15/12/2026, com o padrão, dá 15/08/2026 a 16/12/2026."""
     hoje = hoje or date.today()
-
-    def somar_meses(d, n):
-        m = d.month - 1 + n
-        return date(d.year + m // 12, m % 12 + 1, 1)
-
-    inicio = somar_meses(hoje.replace(day=1), -meses_antes)
-    fim = date.fromordinal(somar_meses(hoje.replace(day=1), meses_depois + 1).toordinal() - 1)
+    m = hoje.month - 1 - meses_antes
+    ano, mes = hoje.year + m // 12, m % 12 + 1
+    ultimo_dia = (date(ano + mes // 12, mes % 12 + 1, 1) - timedelta(days=1)).day
+    inicio = date(ano, mes, min(hoje.day, ultimo_dia))
+    fim = hoje + timedelta(days=dias_depois)
     return inicio, fim

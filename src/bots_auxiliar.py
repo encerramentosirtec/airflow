@@ -6,7 +6,7 @@ from google.oauth2 import service_account
 
 import os
 from src.geoex import Geoex
-from src.geoex_relatorio_id import id_relatorio_reservas, periodo_movel
+from src.geoex_relatorio_id import id_relatorio_reservas, periodo_relatorio
 from src.bots_ccm import Bots
 
 import smtplib
@@ -469,29 +469,12 @@ class Bots_aux():
     # Relatório de Solicitações de Reservas
 
     def relatorio_reservas(self):
-        id_reservas = self.bot.le_celula_google('https://docs.google.com/spreadsheets/d/1RhXWgyRZwEZHU-RAin0l3mrjyGJ5uvvxB86vkD8aIr8', 'Solicitações Geoex', 'A2')
-        download = self.geoex.baixar_relatorio(id_reservas, 'reservas', 'downloads')
-        
-        if download['sucess']:
-            print('Download concluido.')
-        else:
-            print(download)
-            raise Exception(
-                f'''
-                Falha ao baixar csv.
-                Statuscode: { download['status_code'] }
-                Message: { download['data'] }
-                '''
-            )
-        
-    def relatorio_reservas_v2(self):
-        """Versão de teste: gera o id do relatório pelo código, com período móvel,
-        em vez de ler o id fixo da planilha. Salva em downloads/reservas_v2.csv."""
-        inicio, fim = periodo_movel()
+        # Id do relatório gerado pelo código: de 4 meses atrás até amanhã
+        inicio, fim = periodo_relatorio()
         print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
         id_reservas = id_relatorio_reservas(inicio, fim)
 
-        download = self.geoex.baixar_relatorio(id_reservas, 'reservas_v2', 'downloads')
+        download = self.geoex.baixar_relatorio(id_reservas, 'reservas', 'downloads')
 
         if not download['sucess']:
             print(download)
@@ -503,7 +486,7 @@ class Bots_aux():
                 '''
             )
 
-        df = pd.read_csv(os.path.join(self.PATH, 'downloads/reservas_v2.csv'), encoding='ISO-8859-1', sep=';', low_memory=False)
+        df = pd.read_csv(os.path.join(self.PATH, 'downloads/reservas.csv'), encoding='ISO-8859-1', sep=';', low_memory=False)
         print(f'Download concluído: {len(df)} linhas, {df.shape[1]} colunas.')
         if df.empty:
             raise Exception('O relatório veio vazio.')
@@ -513,7 +496,7 @@ class Bots_aux():
 
         # Centro e Depósito como texto, para manter zeros à esquerda (ex.: 0610)
         cabecalho = pd.read_csv(caminho_csv, encoding='ISO-8859-1', sep=';', nrows=0).columns
-        colunas_texto = [c for c in cabecalho if c.strip().lower() in ('Centro', 'Deposito')]
+        colunas_texto = [c for c in cabecalho if c.strip().lower() in ('centro', 'deposito', 'depósito')]
 
         df = pd.read_csv(caminho_csv, encoding='ISO-8859-1', sep=';', thousands='.', decimal=',', low_memory=False,
                          dtype={c: str for c in colunas_texto})
