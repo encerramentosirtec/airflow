@@ -63,3 +63,34 @@ def periodo_relatorio(hoje=None, meses_antes=4, dias_depois=1):
     inicio = date(ano, mes, min(hoje.day, ultimo_dia))
     fim = hoje + timedelta(days=dias_depois)
     return inicio, fim
+
+
+# ---------------------------------------------------------------------------
+# Processos com HRO (Registro Operacional) - filtrado por projetos
+# Modelo copiado do site em 15/12/2026 com 1 projeto (B-1295352, ProjetoId 3556366) e:
+# Tipo Processo = Nota Comercial / Período = Processo criado (sem datas) / Empresa = SIRTEC/SINO.
+# ---------------------------------------------------------------------------
+MODELO_HRO_NOTA_COMERCIAL = 'MmdCNEV0dVRxYVRnUGd5fUtCNG1hSnVxVEhPNHF0YGFUZXRFM2hUZUp9RXV0Z2xnI3RxdHY0dXFUSmdQMmdJYU9UI3FUYDRKSlRnUHxsZ0B1dHV9SiNxVGA0SkpUZ1BnZ2xnQHV0dX1KeUJIZ1BnZ2xnI3FUKTR1VEpnUGd8V1c3fDc3Z2xnOGVhJ3QnNEpnUGdERGlsRFcmbERXKGxdXURsbzdsXUQmbF1dbmx8aWx8V2x8N2x8aV1sfGlubHxpfGx8KGx8Jmxvbmx8aVdsXV1dbF1db2xdXXxsXSZvbF0mfGx8RDdsfEQobHxdRGx8XV1sfF18bHxdb2x8XTdsfF0obHxdaWx8fF1sfHxvbHx8KGx8fGlsfHwmbHxvbmx8b0RsfG9vbHxvV2x8bzdsfG8obHxXbmx8V3xsfFdvbHxXV2x8VzdsfFcobHxXRGxEfCZsXUREbERvbmxEfG5sRG9vbHw3N2x8NyhsfFcmbF1EXWxdRG9sRF1pbF1EV2xEXXxsRHw3bF1EfGxEb3xsRF1EbERXb2xEV11sXVdsXUQobEREKGxdJldsbyhsV25sXSYobERvJmxdJjdsRFd8bHxEaWx8RCZsfF1ubHxdV2x8XSZsfHxubHx8RGx8fHxsfHxXbHx8N2x8b11sfG98bHxvaWx8byZsfFddbHxXaWx8N25sRHxpbF1sRG83bER8KGxXbERubER8RGxEfGxEb2xEV2xERGxEXWxEXSZsaWxEfF1sJmxEfG9sRG9dbDdsKGxdbmxdN2xdKGxEbyhsRF1vbEQmbERdbmxdRGxERCZsRG9XbF18bHxsb2xdXWxEb0RsRHxXbEQobERdKGxEN2xEXTdsRF1XbERsXW9sRGlsRF1dbF1dV2xvV2x8bnxsfG5EbHxuXWx8bm5sXSYmbF0maWx8bihsb2lsfG5XbF0mbmx8bjdsfG5vbF0mRGxvJmxEV0RsRFdubHxuaWxEV2lsRFc3bERXV2xvXWxvfGxvb2xdfF1sXXx8bF18b2dsZ0x2T3E0SnRKZ1BnKG5nbGdkYXF2dGdQZ1hMSExYTEJBVnIgIiBoSEw7WXJnbGdkYXF2dEpnUERsZ2RhcXZ0VidnUEQ+bGdkYUV1cVRKZ1AvMmdYVHY0Z1BnI0xCw41IX0ggIiBJViNIZ2xnXnRFVHFnUGcjQkhoTEBASCBoQlZyX0hnPmwyZ1hUdjRnUGcjTELDjUhfSGdsZ150RVRxZ1BnZz5sMmdYVHY0Z1BnOFhWX3JfTGdsZ150RVRxZ1BnZz5sMmdYVHY0Z1BnTFsjQkxAcmdsZ150RVRxZ1BnQFZCSUxoM0BWWEhnPmwyZ1hUdjRnUGdBQjgjSEBnbGdedEVUcWdQZ2c+bDJnWFR2NGdQZzhAOMOBQlZIZ2xnXnRFVHFnUGdnPmwyZ1hUdjRnUGdJViNIICNCSHtMSUhnbGdedEVUcWdQZ1hISXIgaEhbTEJoVnI7Zz5sMmdYVHY0Z1BnQElySThAIHlCSGdsZ150RVRxZ1BnZz5sMmdYVHY0Z1BnQElySThAICNCSGhMQEBIZ2xnXnRFVHFnUGdnPmwyZ1hUdjRnUGcjQkh7TElIQGdsZ150RVRxZ1BnWSJEXSZXfFddZz5mbGdbVCd9RVRnUGcrckI0bWFKdXFUSE80cXRgYVRldEVnbGdYVHY0Z1BnI3FUYDRKSlRKIGBUdiB5QkggIiBoVGVKfUV1dGdsZ0xDdTRlSnRUVidnUHw+'
+
+
+def id_relatorio_hro(projetos, modelo=MODELO_HRO_NOTA_COMERCIAL):
+    """Id do relatório Processos com HRO para uma lista de projetos.
+
+    projetos: lista de tuplas (ProjetoId, 'B-xxxxxxx').
+    """
+    texto = base64.b64decode(modelo).decode('utf-8')
+
+    # ProjetoId(s): Parametros."Projetos"
+    marcador = '#qT)4uTJgPg'
+    ini_ids = texto.index(marcador) + len(marcador)
+    fim_ids = texto.index('g', ini_ids)
+
+    # nome(s): Filtros "PROJETOS"
+    ini_nomes = texto.index('Y"', fim_ids)
+    fim_nomes = texto.index('g', ini_nomes)
+
+    ids = cifrar(','.join(str(i) for i, _ in projetos))
+    nomes = cifrar(', '.join(n for _, n in projetos))
+
+    texto = texto[:ini_ids] + ids + texto[fim_ids:ini_nomes] + nomes + texto[fim_nomes:]
+    return base64.b64encode(texto.encode('utf-8')).decode()

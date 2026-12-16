@@ -7,6 +7,7 @@ import pandas as pd
 import pandas_gbq
 from time import sleep
 from src.geoex import Geoex
+from src.geoex_relatorio_id import id_relatorio_hro
 from pendulum import timezone
 from hooks.geoex_hook import GeoexHook
 
@@ -167,14 +168,33 @@ class Bots:
 
     # Relatório HRO
     def relatorio(self):
+        # Projetos da aba Infos, coluna E (a partir da linha 2)
         hros = '1o8byF41_AmcXFykW8IcyN7fZkUmRZpICiJWqlpbT82M'
         sh = self.GS_SERVICE.open_by_key(hros)
-        infos = sh.worksheet('Infos').get_all_values()
-        
-        download = self.geoex.baixar_relatorio(infos[1][1], "sudoeste-oeste", 'downloads')
-        download2 = self.geoex.baixar_relatorio(infos[1][2], "norte", 'downloads')
-        
-        if download['sucess']*download2['sucess']:
+        coluna = sh.worksheet('Infos').col_values(5)[1:]
+
+        projetos = []
+        for p in coluna:
+            p = str(p).strip()
+            if p.startswith('B-') and p not in projetos:
+                projetos.append(p)
+        print(f'{len(projetos)} projetos na planilha')
+        if not projetos:
+            raise Exception('Nenhum projeto na coluna E da aba Infos.')
+
+        # ProjetoId de cada projeto no Geoex
+        itens = []
+        for n, projeto in enumerate(projetos, 1):
+            info = self.geoex.consultar_projeto(projeto)
+            if not info['sucess'] or not info['data']:
+                raise Exception(f'Projeto {projeto} não encontrado no Geoex: {info}')
+            itens.append((info['data']['ProjetoId'], projeto))
+            print(f'{n}/{len(projetos)}: {projeto} -> {itens[-1][0]}')
+
+        # Relatório Processos com HRO (Nota Comercial) só com esses projetos
+        download = self.geoex.baixar_relatorio(id_relatorio_hro(itens), 'hro', 'downloads')
+
+        if download['sucess']:
             print('Download concluido.')
         else:
             raise Exception(
@@ -182,18 +202,12 @@ class Bots:
                 Falha ao baixar csv.
                 Statuscode: { download['status_code'] }
                 Message: { download['data'] }
-                Statuscode2: { download2['status_code'] }
-                Message2: { download2['data'] }
                 """
             )
             
     def tratamento(self):
-        df1 = pd.read_csv(os.path.join(self.PATH, 'downloads/sudoeste-oeste.csv'), encoding='ISO-8859-1', sep=';', thousands='.', decimal=',', low_memory=False)
-        print('lendo sudoeste-oeste')
-        df2 = pd.read_csv(os.path.join(self.PATH, 'downloads/norte.csv'), encoding='ISO-8859-1', sep=';', thousands='.', decimal=',', low_memory=False)
-        print('lendo norte')
-        
-        df = pd.concat([df1, df2])
+        df = pd.read_csv(os.path.join(self.PATH, 'downloads/hro.csv'), encoding='ISO-8859-1', sep=';', thousands='.', decimal=',', low_memory=False)
+        print(f'lendo hro: {len(df)} linhas')
         
         print('ajustando status')
         df['STATUS AJUSTADO'] = df['STATUS'].map(self.status_hro)
