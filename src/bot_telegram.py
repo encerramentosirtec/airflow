@@ -18,6 +18,42 @@ def escreve_json(arquivo, dicionario):
     with open(arquivo, "w") as outfile: 
         json.dump(dicionario, outfile)
 
+CABECALHOS_COOKIE = {'cookie': 'cookie', 'gxsessao': 'gxsessao', 'gxbot': 'gxbot', 'user-agent': 'useragent'}
+
+def extrair_cabecalhos(texto):
+    """Lê Cookie, Gxsessao, Gxbot e User-Agent de um texto colado do navegador.
+
+    Aceita:
+    - "Copiar cabeçalhos da requisição" (uma linha "Nome: valor" por cabeçalho)
+    - "Copiar como cURL" (bash, cmd ou PowerShell: -H 'Nome: valor', -b 'cookie')
+    Devolve um dicionário com as chaves encontradas (cookie, gxsessao, gxbot, useragent).
+    """
+    import re
+    achados = {}
+    if not texto:
+        return achados
+
+    # cURL: -H 'Nome: valor' / -H "Nome: valor" / -H ^"Nome: valor^" (cmd)
+    texto_limpo = texto.replace('^"', '"').replace('^', '')
+    for nome, valor in re.findall(r'-H\s+[\'"]([^:\'"]+):\s*([^\'"]*)[\'"]', texto_limpo):
+        chave = CABECALHOS_COOKIE.get(nome.strip().lower())
+        if chave:
+            achados[chave] = valor.strip()
+    m = re.search(r'(?:-b|--cookie)\s+[\'"]([^\'"]+)[\'"]', texto_limpo)
+    if m and 'cookie' not in achados:
+        achados['cookie'] = m.group(1).strip()
+
+    # Bloco de cabeçalhos: "Nome: valor" por linha
+    if not achados:
+        for linha in texto.splitlines():
+            if ':' not in linha:
+                continue
+            nome, valor = linha.split(':', 1)
+            chave = CABECALHOS_COOKIE.get(nome.strip().lower())
+            if chave:
+                achados[chave] = valor.strip()
+    return achados
+
 class Bots:
 
     def __init__(self):
@@ -33,7 +69,7 @@ class Bots:
         self.data_bob = abre_json(os.path.join(self.PATH,'assets/auth_geoex/cookie_ccm.json'))
         self.data_hugo = abre_json(os.path.join(self.PATH,'assets/auth_geoex/cookie_hugo.json'))
 
-    def testa_cookie(self, c='', g='', gb=''):
+    def testa_cookie(self, c='', g='', gb='', ua=None):
         url_geo = 'Cadastro/ConsultarProjeto/Item'
         if c=='' and g=='' and gb=='':
             return False
@@ -43,7 +79,7 @@ class Bots:
 
         cookie = {
             'cookie': c,
-            'useragent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0',
+            'useragent': ua or 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0',
             'gxsessao': g,
             'gxbot': gb
         }
@@ -124,8 +160,10 @@ class Bots:
             self.bot.send_message(message.chat.id, """Bot para atualização das planilhas do Fechamento
             Comandos:
             /help - Ajuda sobre o funcionamento do bot 
-            /cookie - Atualizar cookie e gxsessao
-            /cookie_hugo - Atualizar cookie e gxsessao
+            /cookie - Atualizar cookie e gxsessao (CCM)
+            /cookie_hugo - Atualizar cookie e gxsessao (Hugo)
+            /cookie_heli - Atualizar cookie e gxsessao (Heli)
+            (aceita os cabeçalhos da requisição inteiros ou o cURL)
             /xcom - Atualizar XCom com o cookie
             """)
 
@@ -138,122 +176,80 @@ class Bots:
                 self.bot.send_message(message.chat.id, f'{r.status_code} \n {r.text}')
 
 
-        @self.bot.message_handler(commands=['cookie'])
-        def send_cookie(message):
-            msg = self.bot.send_message(message.chat.id, '''
-            Atualizando informações de acesso ao Geoex.
-            Insira o Cookie:
-            ''')
-            self.bot.register_next_step_handler(msg, ler_cookie)
+        # Destinos dos comandos de cookie: comando -> (nome, dados, arquivo)
+        destinos = {
+            'cookie': ('', self.data_bob, 'assets/auth_geoex/cookie_ccm.json'),
+            'cookie_hugo': (' - Hugo', self.data_hugo, 'assets/auth_geoex/cookie_hugo.json'),
+            'cookie_heli': (' - Heli', self.data_heli, 'assets/auth_geoex/cookie_heli.json'),
+        }
 
-        def ler_cookie(message):
-            self.cookie = message.text
+        def texto_da_mensagem(message):
+            """Texto da mensagem; se vier um arquivo .txt, lê o conteúdo dele."""
+            if message.content_type == 'document':
+                arquivo = self.bot.get_file(message.document.file_id)
+                return self.bot.download_file(arquivo.file_path).decode('utf-8', errors='ignore')
+            return message.text or ''
+
+        def iniciar_cookie(message, comando):
+            nome, _, _ = destinos[comando]
+            msg = self.bot.send_message(message.chat.id, f"""
+            Atualizando informações de acesso ao Geoex{nome}.
+            Cole os cabeçalhos da requisição inteiros (Copiar cabeçalhos da requisição),
+            ou o "Copiar como cURL", ou envie como arquivo .txt.
+            Ou insira só o Cookie, para informar um valor por vez:
+            """)
+            self.bot.register_next_step_handler(msg, ler_cookie, comando)
+
+        def ler_cookie(message, comando):
+            texto = texto_da_mensagem(message)
+            dados = extrair_cabecalhos(texto)
+            if dados.get('cookie') and dados.get('gxsessao') and dados.get('gxbot'):
+                salvar_cookie(message, comando, dados)
+                return
+            if dados:  # colou um bloco, mas faltou algo
+                faltando = [k for k in ('cookie', 'gxsessao', 'gxbot') if not dados.get(k)]
+                self.bot.send_message(message.chat.id, f'Não encontrei: {", ".join(faltando)}. Comece de novo com /{comando}.')
+                return
+            # formato antigo: um valor por mensagem
+            self.cookie = texto.strip()
             msg = self.bot.send_message(message.chat.id, 'Insira Gxbot:')
-            self.bot.register_next_step_handler(msg, ler_gxbot)
+            self.bot.register_next_step_handler(msg, ler_gxbot, comando)
 
-        def ler_gxbot(message):
-            self.gxbot = message.text
+        def ler_gxbot(message, comando):
+            self.gxbot = (message.text or '').strip()
             msg = self.bot.send_message(message.chat.id, 'Insira Gxsessao:')
-            self.bot.register_next_step_handler(msg, ler_gxsessao)
+            self.bot.register_next_step_handler(msg, ler_gxsessao, comando)
 
-        def ler_gxsessao(message):
-            self.gxsessao = message.text
+        def ler_gxsessao(message, comando):
+            self.gxsessao = (message.text or '').strip()
+            salvar_cookie(message, comando, {'cookie': self.cookie, 'gxsessao': self.gxsessao, 'gxbot': self.gxbot})
+
+        def salvar_cookie(message, comando, dados):
+            _, data, arquivo = destinos[comando]
+            cookie_valido = False
             try:
-                cookie_valido = self.testa_cookie(c=self.cookie, g=self.gxsessao, gb=self.gxbot)
-            except:
+                cookie_valido = self.testa_cookie(c=dados['cookie'], g=dados['gxsessao'], gb=dados['gxbot'], ua=dados.get('useragent'))
+            except Exception:
                 traceback.print_exc()
-            
+
             if cookie_valido:
-                '''self.data['cookie']=self.cookie
-                self.data['gxsessao']=self.gxsessao
-                self.data['gxbot']=self.gxbot'''
-                
-                self.data_bob['cookie']=self.cookie
-                self.data_bob['gxsessao']=self.gxsessao
-                self.data_bob['gxbot']=self.gxbot
-                
-                print(self.data_bob)
-                #escreve_json(os.path.join(self.PATH,'assets/auth_geoex/cookie_heli.json'),self.data)
-                escreve_json(os.path.join(self.PATH,'assets/auth_geoex/cookie_ccm.json'),self.data_bob)
+                data['cookie'] = dados['cookie']
+                data['gxsessao'] = dados['gxsessao']
+                data['gxbot'] = dados['gxbot']
+                if dados.get('useragent'):
+                    data['useragent'] = dados['useragent']
+
+                escreve_json(os.path.join(self.PATH, arquivo), data)
                 self.trigger_dag(dag_id='cookie-manut')
                 msg = 'Informações atualizadas com sucesso!'
             else:
                 msg = 'Dados inválidos.'
             self.bot.send_message(message.chat.id, msg)
 
-        @self.bot.message_handler(commands=['cookie_hugo'])
-        def envia_cookie(message):
-            msg = self.bot.send_message(message.chat.id, '''
-            Atualizando informações de acesso ao Geoex - Hugo.
-            Insira o Cookie:
-            ''')
-            self.bot.register_next_step_handler(msg, read_cookie_hugo)
-
-        def read_cookie_hugo(message):
-            self.cookie = message.text
-            msg = self.bot.send_message(message.chat.id, 'Insira Gxbot:')
-            self.bot.register_next_step_handler(msg, read_gxbot_hugo)
-
-        def read_gxbot_hugo(message):
-            self.gxbot = message.text
-            msg = self.bot.send_message(message.chat.id, 'Insira Gxsessao:')
-            self.bot.register_next_step_handler(msg, read_gxsessao_hugo)
-
-        def read_gxsessao_hugo(message):
-            self.gxsessao = message.text
-            try:
-                cookie_valido = self.testa_cookie(c=self.cookie, g=self.gxsessao, gb=self.gxbot)
-            except:
-                traceback.print_exc()
-            
-            if cookie_valido:
-                self.data_hugo['cookie']=self.cookie
-                self.data_hugo['gxsessao']=self.gxsessao
-                self.data_hugo['gxbot']=self.gxbot
-                
-                escreve_json('assets/auth_geoex/cookie_hugo.json', self.data_hugo)
-                self.trigger_dag(dag_id='cookie-manut')
-                msg = 'Informações atualizadas com sucesso!'
-            else:
-                msg = 'Dados inválidos.'
-            self.bot.send_message(message.chat.id, msg)
-
-        @self.bot.message_handler(commands=['cookie_heli'])
-        def envia_cookie(message):
-            msg = self.bot.send_message(message.chat.id, '''
-            Atualizando informações de acesso ao Geoex - Heli.
-            Insira o Cookie:
-            ''')
-            self.bot.register_next_step_handler(msg, read_cookie_heli)
-
-        def read_cookie_heli(message):
-            self.cookie = message.text
-            msg = self.bot.send_message(message.chat.id, 'Insira Gxbot:')
-            self.bot.register_next_step_handler(msg, read_gxbot_heli)
-
-        def read_gxbot_heli(message):
-            self.gxbot = message.text
-            msg = self.bot.send_message(message.chat.id, 'Insira Gxsessao:')
-            self.bot.register_next_step_handler(msg, read_gxsessao_heli)
-
-        def read_gxsessao_heli(message):
-            self.gxsessao = message.text
-            try:
-                cookie_valido = self.testa_cookie(c=self.cookie, g=self.gxsessao, gb=self.gxbot)
-            except:
-                traceback.print_exc()
-            
-            if cookie_valido:
-                self.data_heli['cookie']=self.cookie
-                self.data_heli['gxsessao']=self.gxsessao
-                self.data_heli['gxbot']=self.gxbot
-                
-                escreve_json('assets/auth_geoex/cookie_heli.json', self.data_heli)
-                self.trigger_dag(dag_id='cookie-manut')
-                msg = 'Informações atualizadas com sucesso!'
-            else:
-                msg = 'Dados inválidos.'
-            self.bot.send_message(message.chat.id, msg)
+        @self.bot.message_handler(commands=['cookie', 'cookie_hugo', 'cookie_heli'])
+        def comando_cookie(message):
+            comando = message.text.split()[0].lstrip('/').split('@')[0].lower()
+            iniciar_cookie(message, comando)
 
         @self.bot.message_handler(commands=['senha'])
         def senha(message):
