@@ -1,0 +1,849 @@
+﻿# Extração de relatórios do GSE.Oper (Módulos > Relatórios > Geral) para a pasta compartilhada.
+#
+# Uso, dentro da sessão remota da máquina "GSE Coelba":
+#   powershell -ExecutionPolicy Bypass -File \\tsclient\remoto\oper.ps1
+#
+# Entrada:  <Pasta>\login_oper.txt  1a linha usuário, 2a linha senha (apagado ao ler).
+#           Sem o arquivo (teste manual), pergunta na tela.
+# Filtros:  Período de -DataInicio (padrão: um ano atrás) a -DataFim (padrão: hoje),
+#           depois cada regional de -Regionais.
+# Saída:   <Pasta>\uar_ativo.txt e <Pasta>\uar_atualizado.txt (uma por pesquisa)
+#           <Pasta>\oper.status            "OK" ou "ERRO: ..."
+#           <Pasta>\oper.log               passo a passo (e prints oper_*.png em caso de erro)
+
+param(
+    [string]$Pasta = "\\tsclient\remoto",
+    [string]$Grupo = "MCPSE",
+    [string[]]$Pesquisas = @("MATERIAL UAR ATIVO", "MATERIAL UAR ATUALIZADO"),
+    [string[]]$Regionais = @("OESTE", "SUDOESTE"),
+    [string]$Programa = "D:\GSE\Oper\Oper.exe",
+    [datetime]$DataInicio = (Get-Date).Date.AddYears(-1),
+    [datetime]$DataFim = (Get-Date).Date,
+    # "Usuário já logado" por OUTRA pessoa (outro usuário do Windows): por padrão não derruba, para com erro
+    [switch]$ForcarLogin
+)
+
+$ErrorActionPreference = "Stop"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+$cs = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Accessibility;
+
+public static class OperV1 {
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr p, EnumProc f, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, StringBuilder l);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr d, int id);
+    [DllImport("user32.dll")] static extern IntPtr GetParent(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int acesso, bool herda, uint pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr end, IntPtr tam, int tipo, int prot);
+    [DllImport("kernel32.dll")] static extern bool VirtualFreeEx(IntPtr p, IntPtr end, IntPtr tam, int tipo);
+    [DllImport("kernel32.dll")] static extern bool WriteProcessMemory(IntPtr p, IntPtr end, byte[] b, IntPtr n, out IntPtr w);
+    [DllImport("kernel32.dll")] static extern bool ReadProcessMemory(IntPtr p, IntPtr end, byte[] b, IntPtr n, out IntPtr r);
+    [DllImport("kernel32.dll")] static extern bool IsWow64Process(IntPtr p, out bool wow);
+    [DllImport("oleacc.dll")] static extern int WindowFromAccessibleObject(IAccessible acc, out IntPtr h);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint de, uint para, bool juntar);
+    [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr h);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] static extern void mouse_event(uint f, uint dx, uint dy, uint d, UIntPtr e);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid,
+        [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+    [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible acc, int start, int count,
+        [Out] object[] children, out int obtained);
+
+    public static string Titulo(IntPtr h) { var s = new StringBuilder(512); GetWindowText(h, s, 512); return s.ToString(); }
+    public static string Classe(IntPtr h) { var s = new StringBuilder(256); GetClassName(h, s, 256); return s.ToString(); }
+    public static uint Processo(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+    public static RECT Ret(IntPtr h) { RECT r; GetWindowRect(h, out r); return r; }
+
+    // Janela principal visível cujo título contém o texto
+    public static IntPtr Janela(string parte) {
+        IntPtr achou = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            if (IsWindowVisible(h) && Titulo(h).IndexOf(parte, StringComparison.OrdinalIgnoreCase) >= 0) { achou = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return achou;
+    }
+
+    // Janelas visíveis de um processo com a classe informada (ex.: "#32770" = diálogos do Windows)
+    public static List<IntPtr> JanelasDoProcesso(uint pid, string classe) {
+        var r = new List<IntPtr>();
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            if (IsWindowVisible(h) && Processo(h) == pid && Classe(h) == classe) r.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return r;
+    }
+
+    // Controles visíveis cuja classe contém o texto, em ordem de leitura (de cima para baixo, da esquerda para a direita)
+    public static List<IntPtr> Filhos(IntPtr pai, string classeContem) {
+        var r = new List<IntPtr>();
+        EnumChildWindows(pai, delegate(IntPtr h, IntPtr l) {
+            if (IsWindowVisible(h) && Classe(h).IndexOf(classeContem, StringComparison.OrdinalIgnoreCase) >= 0) r.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        r.Sort(delegate(IntPtr a, IntPtr b) {
+            RECT ra = Ret(a), rb = Ret(b);
+            if (Math.Abs(ra.T - rb.T) > 5) return ra.T.CompareTo(rb.T);
+            return ra.L.CompareTo(rb.L);
+        });
+        return r;
+    }
+
+    public static IntPtr FilhoComTexto(IntPtr pai, string classeContem, string texto) {
+        foreach (var h in Filhos(pai, classeContem)) if (Titulo(h) == texto) return h;
+        return IntPtr.Zero;
+    }
+
+    public static void Texto(IntPtr h, string t) { SendMessage(h, 0x000C, IntPtr.Zero, t); }            // WM_SETTEXT
+    public static string LerTexto(IntPtr h) {
+        int n = Int(SendMessage(h, 0x000E, IntPtr.Zero, IntPtr.Zero));                                    // WM_GETTEXTLENGTH
+        var sb = new StringBuilder(n + 2); SendMessage(h, 0x000D, (IntPtr)(n + 1), sb); return sb.ToString(); // WM_GETTEXT
+    }
+    public static void Clicar(IntPtr botao) { PostMessage(botao, 0x00F5, IntPtr.Zero, IntPtr.Zero); }  // BM_CLICK (sem esperar)
+    public static void Fechar(IntPtr janela) { PostMessage(janela, 0x0010, IntPtr.Zero, IntPtr.Zero); } // WM_CLOSE
+
+    // Retorno de mensagem como int, sem estourar (o Oper pode ser 32 bits e o PowerShell 64)
+    static int Int(IntPtr p) { return unchecked((int)p.ToInt64()); }
+
+    // Itens de um combo: pelas mensagens do combo; se vierem vazios (combo desenhado pelo programa), pelo MSAA
+    public static List<string> ItensCombo(IntPtr combo) {
+        var r = new List<string>();
+        int n = Int(SendMessage(combo, 0x0146, IntPtr.Zero, IntPtr.Zero));        // CB_GETCOUNT
+        for (int k = 0; k < n && k < 2000; k++) {
+            int len = Int(SendMessage(combo, 0x0149, (IntPtr)k, IntPtr.Zero));    // CB_GETLBTEXTLEN
+            if (len < 0 || len > 4000) { r.Add(""); continue; }
+            var sb = new StringBuilder(len + 2);
+            SendMessage(combo, 0x0148, (IntPtr)k, sb);                             // CB_GETLBTEXT
+            r.Add(sb.ToString());
+        }
+        if (r.TrueForAll(delegate(string x) { return String.IsNullOrEmpty(x); })) {
+            var m = new List<string>();
+            try { Coletar(Objeto(combo), 0, 34, m, 0); } catch { }                 // 34 = list item
+            if (m.Count == n || r.Count == 0) return m;
+        }
+        return r;
+    }
+    static void Coletar(IAccessible acc, object id, int papel, List<string> r, int nivel) {
+        if (nivel > 10) return;
+        try {
+            object p = acc.get_accRole(id);
+            if (p is int && (int)p == papel) { r.Add(acc.get_accName(id) ?? ""); return; }
+        } catch { }
+        if (!(id is int) || (int)id != 0) return;
+        int n = 0; try { n = acc.accChildCount; } catch { }
+        if (n <= 0) return;
+        var fs = new object[n]; int obt;
+        if (AccessibleChildren(acc, 0, n, fs, out obt) != 0) return;
+        for (int i = 0; i < obt; i++) {
+            if (fs[i] is IAccessible) Coletar((IAccessible)fs[i], 0, papel, r, nivel + 1);
+            else Coletar(acc, fs[i], papel, r, nivel + 1);
+        }
+    }
+    // Abre/fecha a lista do combo (CB_SHOWDROPDOWN): dispara o evento DropDown, que pode carregar os itens
+    public static void AbrirLista(IntPtr combo, bool abrir) { PostMessage(combo, 0x014F, (IntPtr)(abrir ? 1 : 0), IntPtr.Zero); }
+    public static int IndiceAtual(IntPtr combo) { return Int(SendMessage(combo, 0x0147, IntPtr.Zero, IntPtr.Zero)); }  // CB_GETCURSEL
+    // Clique de mouse de verdade no controle (traz a janela para frente antes).
+    // doLadoDireito > 0: clica a essa distância da borda direita (setinha do combo)
+    public static void CliqueReal(IntPtr h, int doLadoDireito) {
+        SetForegroundWindow(GetAncestor(h, 2));
+        Thread.Sleep(300);
+        RECT r = Ret(h);
+        int x = doLadoDireito > 0 ? r.R - doLadoDireito : doLadoDireito < 0 ? r.L - doLadoDireito : (r.L + r.R) / 2;
+        int y = (r.T + r.B) / 2;
+        SetCursorPos(x, y);
+        Thread.Sleep(100);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);   // botão esquerdo para baixo
+        Thread.Sleep(80);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);   // botão esquerdo para cima
+    }
+    public static int ContarCombo(IntPtr combo) { return Int(SendMessage(combo, 0x0146, IntPtr.Zero, IntPtr.Zero)); }
+    // Caixa marcada? Pelo estado do MSAA (o Oper desenha as caixas por conta própria, então o
+    // BM_GETCHECK do Windows não acompanha); se o MSAA falhar, usa o BM_GETCHECK
+    public static bool Marcado(IntPtr botao) {
+        try {
+            Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+            object o; AccessibleObjectFromWindow(botao, 0xFFFFFFFC, ref iid, out o);   // OBJID_CLIENT
+            object st = ((IAccessible)o).get_accState(0);
+            if (st is int) return (((int)st) & 0x10) != 0;                 // STATE_SYSTEM_CHECKED
+        } catch { }
+        return Int(SendMessage(botao, 0x00F0, IntPtr.Zero, IntPtr.Zero)) == 1;  // BM_GETCHECK
+    }
+
+    // Plano B: escolhe o item do combo pela ação padrão do MSAA (duplo clique no item, como o usuário)
+    public static bool SelecionarMsaa(IntPtr combo, string texto) {
+        IAccessible d; object f;
+        if (!Achar(Objeto(combo), 0, 34, texto, 0, out d, out f)) return false;
+        var t = new Thread(delegate() { try { d.accDoDefaultAction(f); } catch { } });
+        t.IsBackground = true; t.SetApartmentState(ApartmentState.MTA); t.Start(); t.Join(5000);
+        return true;
+    }
+
+    public static int IndiceCombo(IntPtr combo, string texto) {
+        int i = Int(SendMessage(combo, 0x0158, (IntPtr)(-1), texto));             // CB_FINDSTRINGEXACT
+        if (i >= 0) return i;
+        var itens = ItensCombo(combo);
+        for (int k = 0; k < itens.Count; k++)
+            if (String.Equals(Norm(itens[k]), Norm(texto), StringComparison.OrdinalIgnoreCase)) return k;
+        return -1;
+    }
+    // "Período *" (filtro obrigatório) = "Período"
+    public static string Norm(string t) { return (t ?? "").Trim().TrimEnd('*').Trim();
+    }
+
+    // Escolhe um item do combo e avisa o programa (como se o usuário tivesse escolhido)
+    public static bool EscolherCombo(IntPtr combo, string texto) {
+        int i = IndiceCombo(combo, texto);
+        if (i < 0) return false;
+        SendMessage(combo, 0x014E, (IntPtr)i, IntPtr.Zero);              // CB_SETCURSEL
+        int id = GetDlgCtrlID(combo);
+        IntPtr pai = GetParent(combo);
+        SendMessage(pai, 0x0111, (IntPtr)((1 << 16) | (id & 0xFFFF)), combo);   // WM_COMMAND / CBN_SELCHANGE
+        SendMessage(pai, 0x0111, (IntPtr)((9 << 16) | (id & 0xFFFF)), combo);   // WM_COMMAND / CBN_SELENDOK (SelectionChangeCommitted)
+        return true;
+    }
+    public static int ItensLista(IntPtr lista) { return Int(SendMessage(lista, 0x1004, IntPtr.Zero, IntPtr.Zero)); } // LVM_GETITEMCOUNT
+
+    // ---- Campos de texto ----
+    public static int TamanhoTexto(IntPtr h) { return Int(SendMessage(h, 0x000E, IntPtr.Zero, IntPtr.Zero)); }  // WM_GETTEXTLENGTH
+    // Digita caractere por caractere no campo (WM_CHAR), como o teclado faria, sem precisar de foco
+    public static void Digitar(IntPtr h, string t) {
+        foreach (char ch in t) SendMessage(h, 0x0102, (IntPtr)ch, IntPtr.Zero);
+    }
+    // Põe o foco do teclado no campo (para o plano B com SendKeys)
+    public static void Focar(IntPtr janela, IntPtr campo) {
+        SetForegroundWindow(janela);
+        uint p; uint t = GetWindowThreadProcessId(campo, out p);
+        uint eu = GetCurrentThreadId();
+        AttachThreadInput(eu, t, true);
+        SetFocus(campo);
+        AttachThreadInput(eu, t, false);
+    }
+
+    // Controle descendente com o id informado
+    public static IntPtr PorId(IntPtr pai, int id) {
+        IntPtr achou = IntPtr.Zero;
+        EnumChildWindows(pai, delegate(IntPtr h, IntPtr l) {
+            if (GetDlgCtrlID(h) == id && IsWindowVisible(h)) { achou = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return achou;
+    }
+    // Janela de arquivo (Salvar/Abrir) e não uma mensagem?
+    public static bool JanelaDeArquivo(IntPtr dlg) {
+        return PorId(dlg, 0x47C) != IntPtr.Zero || Filhos(dlg, "DirectUIHWND").Count > 0;
+    }
+
+    // ---- Janela padrão "Salvar como" do Windows ----
+    // Preenche o campo "Nome" com o caminho completo e clica em Salvar (botão IDOK)
+    public static bool PreencherSalvar(IntPtr dlg, string caminho) {
+        IntPtr campo = IntPtr.Zero;
+        IntPtr c = PorId(dlg, 0x47C);                      // caixa "Nome" (ComboBoxEx32 > ComboBox > Edit), em qualquer nível
+        if (c != IntPtr.Zero) {
+            if (Classe(c) == "Edit") campo = c;
+            else { var e = Filhos(c, "Edit"); if (e.Count > 0) campo = e[0]; }
+        }
+        if (campo == IntPtr.Zero) campo = GetDlgItem(dlg, 0x480);   // diálogo no estilo antigo
+        if (campo == IntPtr.Zero) return false;
+        Texto(campo, caminho);
+        if (LerTexto(campo) != caminho) return false;
+        IntPtr ok = GetDlgItem(dlg, 1);
+        if (ok == IntPtr.Zero) return false;
+        Clicar(ok);
+        return true;
+    }
+
+    // ---- Datas (DateTimePicker) ----
+    // O ponteiro das mensagens do DateTimePicker precisa estar na memória do próprio Oper:
+    // reserva um pedaço lá, grava a data, avisa o controle (DTM_SETSYSTEMTIME) e avisa o programa
+    // com a mesma notificação de quando o usuário muda a data (WM_NOTIFY / DTN_DATETIMECHANGE).
+    static byte[] SysTime(DateTime d) {
+        short[] v = { (short)d.Year, (short)d.Month, (short)d.DayOfWeek, (short)d.Day,
+                      (short)d.Hour, (short)d.Minute, (short)d.Second, 0 };
+        var b = new byte[16]; Buffer.BlockCopy(v, 0, b, 0, 16); return b;
+    }
+    static void Gravar(IntPtr proc, IntPtr end, byte[] b) {
+        IntPtr n; if (!WriteProcessMemory(proc, end, b, (IntPtr)b.Length, out n)) throw new Exception("WriteProcessMemory falhou");
+    }
+    public static string DefinirData(IntPtr dtp, DateTime d) {
+        IntPtr proc = OpenProcess(0x0438, false, Processo(dtp));     // VM_OPERATION | VM_READ | VM_WRITE | QUERY_INFORMATION
+        if (proc == IntPtr.Zero) throw new Exception("OpenProcess falhou: " + Marshal.GetLastWin32Error());
+        try {
+            bool wow = false;
+            bool alvo32 = !Environment.Is64BitOperatingSystem || (IsWow64Process(proc, out wow) && wow);
+            IntPtr mem = VirtualAllocEx(proc, IntPtr.Zero, (IntPtr)256, 0x3000, 0x04);
+            if (mem == IntPtr.Zero) throw new Exception("VirtualAllocEx falhou: " + Marshal.GetLastWin32Error());
+            try {
+                byte[] st = SysTime(d);
+                Gravar(proc, mem, st);
+                SendMessage(dtp, 0x1002, IntPtr.Zero, mem);                   // DTM_SETSYSTEMTIME, GDT_VALID
+
+                int id = GetDlgCtrlID(dtp);
+                int hdr = alvo32 ? 12 : 24;                                   // tamanho do NMHDR
+                var nm = new byte[hdr + 4 + 16 + 4];
+                long hwnd = dtp.ToInt64();
+                if (alvo32) {
+                    BitConverter.GetBytes(unchecked((int)hwnd)).CopyTo(nm, 0);
+                    BitConverter.GetBytes(id).CopyTo(nm, 4);
+                    BitConverter.GetBytes(-759).CopyTo(nm, 8);                // DTN_DATETIMECHANGE
+                } else {
+                    BitConverter.GetBytes(hwnd).CopyTo(nm, 0);
+                    BitConverter.GetBytes((long)id).CopyTo(nm, 8);
+                    BitConverter.GetBytes(-759).CopyTo(nm, 16);
+                }
+                BitConverter.GetBytes(0).CopyTo(nm, hdr);                     // dwFlags = GDT_VALID
+                st.CopyTo(nm, hdr + 4);
+                IntPtr memNm = IntPtr.Add(mem, 64);
+                Gravar(proc, memNm, nm);
+                SendMessage(GetParent(dtp), 0x004E, (IntPtr)id, memNm);       // WM_NOTIFY
+
+                // confere o que ficou no controle
+                Gravar(proc, mem, new byte[16]);
+                SendMessage(dtp, 0x1001, IntPtr.Zero, mem);                   // DTM_GETSYSTEMTIME
+                var lido = new byte[16]; IntPtr r;
+                ReadProcessMemory(proc, mem, lido, (IntPtr)16, out r);
+                return String.Format("{0:D2}/{1:D2}/{2:D4}",
+                    BitConverter.ToUInt16(lido, 6), BitConverter.ToUInt16(lido, 2), BitConverter.ToUInt16(lido, 0));
+            } finally { VirtualFreeEx(proc, mem, IntPtr.Zero, 0x8000); }
+        } finally { CloseHandle(proc); }
+    }
+
+    public static string LerData(IntPtr dtp) {
+        IntPtr proc = OpenProcess(0x0438, false, Processo(dtp));
+        if (proc == IntPtr.Zero) return "?";
+        try {
+            IntPtr mem = VirtualAllocEx(proc, IntPtr.Zero, (IntPtr)64, 0x3000, 0x04);
+            if (mem == IntPtr.Zero) return "?";
+            try {
+                Gravar(proc, mem, new byte[16]);
+                SendMessage(dtp, 0x1001, IntPtr.Zero, mem);                   // DTM_GETSYSTEMTIME
+                var lido = new byte[16]; IntPtr r;
+                ReadProcessMemory(proc, mem, lido, (IntPtr)16, out r);
+                return String.Format("{0:D2}/{1:D2}/{2:D4}",
+                    BitConverter.ToUInt16(lido, 6), BitConverter.ToUInt16(lido, 2), BitConverter.ToUInt16(lido, 0));
+            } finally { VirtualFreeEx(proc, mem, IntPtr.Zero, 0x8000); }
+        } finally { CloseHandle(proc); }
+    }
+
+    // Linhas de uma lista (ListView) pelo MSAA: texto da 1a coluna | demais colunas
+    public static List<string> LinhasLista(IntPtr lista) {
+        var r = new List<string>();
+        IAccessible acc = Objeto(lista);
+        int n = 0; try { n = acc.accChildCount; } catch { }
+        for (int i = 1; i <= n; i++) {
+            try {
+                object papel = acc.get_accRole(i);
+                if (!(papel is int) || (int)papel != 34) continue;           // list item
+                string nome = acc.get_accName(i), desc = null;
+                try { desc = acc.get_accDescription(i); } catch { }
+                r.Add(nome + (String.IsNullOrEmpty(desc) ? "" : " | " + desc));
+            } catch { }
+        }
+        return r;
+    }
+
+    // ---- MSAA (itens sem janela própria: menus e botões de barra de ferramentas) ----
+    static IAccessible Objeto(IntPtr h) {
+        Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+        object o; AccessibleObjectFromWindow(h, 0, ref iid, out o); return (IAccessible)o;
+    }
+    static bool Achar(IAccessible acc, object id, int papel, string nome, int nivel, out IAccessible dono, out object filho) {
+        dono = null; filho = null;
+        if (nivel > 25) return false;
+        try {
+            object r = acc.get_accRole(id);
+            if (r is int && (int)r == papel && acc.get_accName(id) == nome) { dono = acc; filho = id; return true; }
+        } catch { }
+        if (!(id is int) || (int)id != 0) return false;
+        int n = 0; try { n = acc.accChildCount; } catch { }
+        if (n <= 0) return false;
+        var fs = new object[n]; int obt;
+        if (AccessibleChildren(acc, 0, n, fs, out obt) != 0) return false;
+        for (int i = 0; i < obt; i++) {
+            bool ok = fs[i] is IAccessible
+                ? Achar((IAccessible)fs[i], 0, papel, nome, nivel + 1, out dono, out filho)
+                : Achar(acc, fs[i], papel, nome, nivel + 1, out dono, out filho);
+            if (ok) return true;
+        }
+        return false;
+    }
+    public static bool ExisteMsaa(IntPtr janela, int papel, string nome) {
+        IAccessible d; object f; return Achar(Objeto(janela), 0, papel, nome, 0, out d, out f);
+    }
+    // Janela (hwnd) de um elemento achado pelo MSAA (ex.: campo "Senha")
+    public static IntPtr JanelaMsaa(IntPtr janela, int papel, string nome) {
+        IAccessible d; object f;
+        if (!Achar(Objeto(janela), 0, papel, nome, 0, out d, out f)) return IntPtr.Zero;
+        IntPtr h; if (WindowFromAccessibleObject(d, out h) != 0) return IntPtr.Zero;
+        return h == janela ? IntPtr.Zero : h;
+    }
+    // Executa a ação padrão (Press) numa thread separada: se ela abrir uma janela modal, o script não trava
+    public static void AcaoMsaa(IntPtr janela, int papel, string nome) {
+        var t = new Thread(delegate() {
+            try {
+                IAccessible d; object f;
+                if (Achar(Objeto(janela), 0, papel, nome, 0, out d, out f)) d.accDoDefaultAction(f);
+            } catch { }
+        });
+        t.IsBackground = true;
+        t.SetApartmentState(ApartmentState.MTA);
+        t.Start();
+    }
+}
+'@
+Add-Type -TypeDefinition $cs -ReferencedAssemblies Accessibility
+
+$PAPEL_ITEM_MENU = 12
+$PAPEL_BOTAO = 43
+if (-not (Test-Path -LiteralPath $Pasta)) {
+    # sessão sem a pasta compartilhada (teste rodando direto na máquina): usa a pasta do script
+    Write-Host "Pasta $Pasta não encontrada, usando $PSScriptRoot"
+    $Pasta = $PSScriptRoot
+}
+$log = Join-Path $Pasta "oper.log"
+$status = Join-Path $Pasta "oper.status"
+$script:etapa = "início"
+$script:nPrint = 0
+
+function Passo([string]$t) {
+    $script:etapa = $t
+    Log $t
+}
+
+function Log([string]$t) {
+    $linha = (Get-Date -Format "dd/MM/yyyy HH:mm:ss") + "  " + $t
+    Write-Host $linha
+    try { Add-Content -Path $log -Value $linha -Encoding UTF8 } catch {}
+}
+
+function Print([string]$nome) {
+    # Print da tela inteira da sessão, para diagnóstico
+    try {
+        $script:nPrint++
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+        $arq = Join-Path $Pasta ("oper_{0:D2}_{1}.png" -f $script:nPrint, $nome)
+        $bmp.Save($arq, [System.Drawing.Imaging.ImageFormat]::Png)
+        $g.Dispose(); $bmp.Dispose()
+        Log "print salvo: $arq"
+    } catch { Log "não consegui salvar o print: $_" }
+}
+
+function Esperar([scriptblock]$condicao, [int]$segundos, [string]$oque) {
+    $fim = (Get-Date).AddSeconds($segundos)
+    while ((Get-Date) -lt $fim) {
+        $r = & $condicao
+        if ($r) { return $r }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "tempo esgotado esperando: $oque"
+}
+
+function LerLogin {
+    $arq = Join-Path $Pasta "login_oper.txt"
+    if (Test-Path $arq) {
+        $l = @(Get-Content $arq)
+        Remove-Item $arq -Force
+        if ($l.Count -lt 2 -or -not $l[1]) { throw "login_oper.txt sem a senha na 2a linha" }
+        return @(($l[0].Trim() -replace '^.*\\', ''), $l[1])   # sem o AMER\ na frente
+    }
+    # teste manual: Enter usa o usuário do Windows desta sessão; a senha é a da rede (AMER)
+    $u = Read-Host "Usuário do Oper [Enter = $env:USERNAME]"
+    if (-not $u) { $u = $env:USERNAME }
+    $u = $u -replace '^.*\\', ''   # sem o AMER\ na frente
+    $s = Read-Host "Senha (a mesma da rede)" -AsSecureString
+    $s = (New-Object System.Net.NetworkCredential("", $s)).Password
+    # sem senha nem tenta: uma tentativa inválida conta para o bloqueio do usuário AMER
+    if (-not $s) { throw "senha vazia: digite a senha no PowerShell quando ele pedir (aparecem asteriscos)" }
+    return @($u, $s)
+}
+
+function AbrirOperLogado {
+    $principal = [OperV1]::Janela("GSE.Oper - Rede Neo")
+    if ($principal -ne [IntPtr]::Zero -and [OperV1]::Titulo($principal) -like "*Servidor:*") {
+        Passo "Oper já aberto e logado"
+        return $principal
+    }
+    if ($principal -eq [IntPtr]::Zero -and [OperV1]::Janela("Acesso ao GSE.Oper") -eq [IntPtr]::Zero) {
+        Passo "abrindo o Oper ($Programa)"
+        Start-Process -FilePath $Programa -WorkingDirectory (Split-Path $Programa)
+    }
+    Passo "esperando a tela de login"
+    $login = Esperar { $h = [OperV1]::Janela("Acesso ao GSE.Oper"); if ($h -ne [IntPtr]::Zero) { $h } } 90 "tela de login do Oper"
+    Start-Sleep -Seconds 1
+
+    Passo "lendo usuário e senha"
+    $usuario, $senha = LerLogin
+
+    # Campos pelo nome (MSAA); se não achar, pela posição (de cima para baixo: usuário, senha)
+    $campos = [OperV1]::Filhos($login, "EDIT")
+    foreach ($e in $campos) {
+        $r = [OperV1]::Ret($e)
+        Log ("   campo: classe {0}, posição {1},{2}, {3} caractere(s)" -f [OperV1]::Classe($e), $r.L, $r.T, [OperV1]::TamanhoTexto($e))
+    }
+    $campoUsu = [OperV1]::JanelaMsaa($login, 42, "Usuário")
+    $campoSen = [OperV1]::JanelaMsaa($login, 42, "Senha")
+    if ($campoUsu -eq [IntPtr]::Zero -and $campos.Count -ge 2) { $campoUsu = $campos[0] }
+    if ($campoSen -eq [IntPtr]::Zero -and $campos.Count -ge 2) { $campoSen = $campos[1] }
+    if ($campoUsu -eq [IntPtr]::Zero -or $campoSen -eq [IntPtr]::Zero) { Print "login"; throw "não achei os campos de usuário e senha" }
+
+    Passo "login: usuário"
+    if ([OperV1]::LerTexto($campoUsu) -ne $usuario) {
+        [OperV1]::Texto($campoUsu, "")
+        [OperV1]::Digitar($campoUsu, $usuario)
+    }
+    Log ("   usuário no campo: '{0}'" -f [OperV1]::LerTexto($campoUsu))
+
+    Passo "login: senha"
+    [OperV1]::Texto($campoSen, "")
+    [OperV1]::Digitar($campoSen, $senha)
+    $n = [OperV1]::TamanhoTexto($campoSen)
+    Log "   senha: $n caractere(s) no campo (esperado $($senha.Length))"
+    if ($n -ne $senha.Length) {
+        # plano B: foco no campo e digitação pelo teclado
+        Passo "login: senha pelo teclado"
+        [OperV1]::Texto($campoSen, "")
+        [OperV1]::Focar($login, $campoSen)
+        Start-Sleep -Milliseconds 300
+        $esc = ($senha.ToCharArray() | ForEach-Object { if ('+^%~(){}[]'.Contains([string]$_)) { "{$_}" } else { [string]$_ } }) -join ''
+        [System.Windows.Forms.SendKeys]::SendWait($esc)
+        $esc = $null
+        Start-Sleep -Milliseconds 300
+        Log ("   senha: {0} caractere(s) no campo" -f [OperV1]::TamanhoTexto($campoSen))
+    }
+    $senha = $null
+
+    Passo "login: Conectar"
+    $procOper = [OperV1]::Processo($login)
+    [OperV1]::AcaoMsaa($login, $PAPEL_BOTAO, "Conectar")
+
+    # espera a janela principal; se o Oper mostrar uma mensagem (senha errada etc.), para com o texto dela
+    $fim = (Get-Date).AddSeconds(120)
+    while ($true) {
+        $h = [OperV1]::Janela("GSE.Oper - Rede Neo")
+        if ($h -ne [IntPtr]::Zero -and [OperV1]::Titulo($h) -like "*Servidor:*" -and [OperV1]::Janela("Acesso ao GSE.Oper") -eq [IntPtr]::Zero) { break }
+        $msgs = [OperV1]::JanelasDoProcesso($procOper, "#32770")
+        if ($msgs.Count -gt 0) {
+            $m = $msgs[0]
+            $tit = [OperV1]::Titulo($m)
+            $txt = (@([OperV1]::Filhos($m, "Static")) | ForEach-Object { [OperV1]::Titulo($_) } | Where-Object { $_ }) -join " "
+            $txt1 = ($txt -replace '\s+', ' ')
+            if ($tit -like "*logado*") {
+                # "Usuário já logado ... Usuário SO: xxx ... Continuar com o acesso ?" (Sim/Não)
+                $outro = if ($txt -match 'Usu.rio SO:\s*(\S+?)(?=\s|Data|$)') { $Matches[1] } else { "" }
+                $meu = $outro -and ($outro -ieq $env:USERNAME)
+                $sim = [OperV1]::PorId($m, 6); $nao = [OperV1]::PorId($m, 7)
+                if ($meu -or $ForcarLogin) {
+                    $porque = if ($meu) { "é o próprio usuário $outro (sessão antiga)" } else { "-ForcarLogin" }
+                    Passo "login: '$tit' ($txt1) -> continuar, $porque"
+                    if ($sim -eq [IntPtr]::Zero) { Print "login_mensagem"; throw "não achei o botão Sim na mensagem '$tit'" }
+                    [OperV1]::Clicar($sim)
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+                Print "login_mensagem"
+                if ($nao -ne [IntPtr]::Zero) { [OperV1]::Clicar($nao) }
+                throw "o Oper está aberto com este login por outra pessoa (usuário do Windows '$outro'); não derrubei. Mensagem: $txt1. Para derrubar mesmo assim, rode com -ForcarLogin"
+            }
+            Print "login_mensagem"
+            throw ("o Oper mostrou a mensagem '{0}': {1}" -f $tit, $txt1)
+        }
+        if ((Get-Date) -gt $fim) { Print "login"; throw "tempo esgotado esperando o Oper concluir o login" }
+        Start-Sleep -Milliseconds 500
+    }
+    Passo "login concluído"
+    return $h
+}
+
+function AbrirRelatorios($principal) {
+    $rel = [OperV1]::Janela("Relatórios da Operação")
+    if ($rel -ne [IntPtr]::Zero) { [OperV1]::Fechar($rel); Start-Sleep -Seconds 2 }   # começa sempre com a tela limpa
+    Passo "menu Módulos > Relatórios > Geral"
+    [OperV1]::AcaoMsaa($principal, $PAPEL_ITEM_MENU, "Geral")
+    $rel = Esperar { $h = [OperV1]::Janela("Relatórios da Operação"); if ($h -ne [IntPtr]::Zero) { $h } } 60 "a tela Relatórios da Operação"
+    Start-Sleep -Seconds 2
+    return $rel
+}
+
+function Combos($rel, [int]$minimo = 4) {
+    # Em ordem de leitura: grupo de pesquisa, nome da pesquisa, campo do filtro, valor do filtro
+    # (com o campo "Período" o combo de valor fica escondido, por isso o mínimo pode ser 3)
+    $c = [OperV1]::Filhos($rel, "COMBOBOX")
+    if ($c.Count -lt $minimo) { Print "combos"; throw "esperava $minimo combos na tela de relatórios, achei $($c.Count)" }
+    return $c
+}
+
+function EsperarItens($combo, [int]$segundos) {
+    $fim = (Get-Date).AddSeconds($segundos)
+    while ((Get-Date) -lt $fim) {
+        if ([OperV1]::ContarCombo($combo) -gt 0) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+# Espera uma condição sem dar erro: devolve o resultado ou $null
+function Tentar([scriptblock]$condicao, [int]$segundos) {
+    $fim = (Get-Date).AddSeconds($segundos)
+    while ((Get-Date) -lt $fim) {
+        $r = & $condicao
+        if ($r) { return $r }
+        Start-Sleep -Milliseconds 500
+    }
+    return $null
+}
+
+function Norm([string]$t) { [OperV1]::Norm($t) }
+
+# O Oper só carrega as listas e só reage às escolhas com mouse/teclado de verdade:
+# clique na setinha (abre e carrega a lista), setas até o item e Enter. Se já estiver escolhido, não mexe.
+function Escolher($combo, [string]$texto, [string]$descricao) {
+    if (-not [OperV1]::IsWindowEnabled($combo)) { Print "combo_desabilitado"; throw "o combo '$descricao' está desabilitado" }
+    if ((Norm ([OperV1]::LerTexto($combo))) -eq (Norm $texto)) { Log "$descricao já está '$texto'"; return }
+
+    [OperV1]::CliqueReal($combo, 8)
+    if (-not (EsperarItens $combo 20)) {
+        [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+        Print "combo_vazio"; throw "o combo '$descricao' não carregou nenhum item"
+    }
+    Start-Sleep -Milliseconds 300
+    $idx = [OperV1]::IndiceCombo($combo, $texto)
+    if ($idx -lt 0) {
+        [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+        $itens = [OperV1]::ItensCombo($combo)
+        Log ("opções de '{0}' ({1}): {2}" -f $descricao, $itens.Count, (($itens | ForEach-Object { "'$_'" }) -join ', '))
+        Print "combo"
+        throw "não achei '$texto' em '$descricao'"
+    }
+    [System.Windows.Forms.SendKeys]::SendWait("{HOME}" + ("{DOWN}" * $idx) + "{ENTER}")
+    Start-Sleep -Milliseconds 1500
+    $atual = [OperV1]::LerTexto($combo)
+    Passo "$descricao = '$atual'"
+    if ((Norm $atual) -ne (Norm $texto)) { Print "combo_errado"; throw "'$descricao' ficou '$atual' em vez de '$texto'" }
+}
+
+# Digita a data na caixa (dia, seta para a direita, mês, seta, ano), como o usuário
+function DigitarData($dtp, [datetime]$d, [string]$descricao) {
+    $esperado = $d.ToString("dd/MM/yyyy")
+    if ([OperV1]::LerData($dtp) -eq $esperado) { Log "$descricao já está $esperado"; return }
+    [OperV1]::CliqueReal($dtp, -10)              # clique no dia (início da caixa)
+    Start-Sleep -Milliseconds 500
+    [System.Windows.Forms.SendKeys]::SendWait($d.ToString("dd") + "{RIGHT}" + $d.ToString("MM") + "{RIGHT}" + $d.ToString("yyyy"))
+    Start-Sleep -Milliseconds 800
+    $lido = [OperV1]::LerData($dtp)
+    Passo "$descricao = $lido"
+    if ($lido -ne $esperado) { Print "data"; throw "$descricao ficou $lido em vez de $esperado" }
+}
+
+# Confirma as mensagens do Oper ("Confirma pesquisa?", "Arquivo ... gerado !"): clica OK e registra o texto.
+# Não toca na janela de salvar arquivo. Devolve quantas confirmou.
+function TratarPopups($proc) {
+    $n = 0
+    foreach ($m in @([OperV1]::JanelasDoProcesso($proc, "#32770"))) {
+        if ([OperV1]::JanelaDeArquivo($m)) { continue }
+        $txt = (@([OperV1]::Filhos($m, "Static")) | ForEach-Object { [OperV1]::Titulo($_) } | Where-Object { $_ }) -join " "
+        $ok = [OperV1]::FilhoComTexto($m, "Button", "OK")
+        if ($ok -eq [IntPtr]::Zero) { $b = @([OperV1]::Filhos($m, "Button")); if ($b.Count) { $ok = $b[0] } }
+        Log ("mensagem '{0}': {1} -> OK" -f [OperV1]::Titulo($m), $txt)
+        if ($ok -ne [IntPtr]::Zero) { [OperV1]::Clicar($ok) } else { [OperV1]::Fechar($m) }
+        $n++
+    }
+    Start-Sleep -Milliseconds 500
+    return $n
+}
+
+# Clica num botão/caixa: primeiro por mensagem; se nada mudar, com clique de mouse de verdade
+function ClicarConferindo($botao, [scriptblock]$mudou, [string]$descricao) {
+    [OperV1]::Clicar($botao)
+    if (Tentar $mudou 4) { return }
+    Log "$descricao`: clique por mensagem não funcionou, clicando com o mouse"
+    [OperV1]::CliqueReal($botao, 0)
+    if (Tentar $mudou 10) { return }
+    Print "clique"
+    throw "$descricao não funcionou"
+}
+
+function ExtrairPesquisa($rel, [string]$pesquisa) {
+    # MATERIAL UAR ATIVO -> uar_ativo.txt ; MATERIAL UAR ATUALIZADO -> uar_atualizado.txt
+    $nomeArq = ((($pesquisa -replace '^MATERIAL\s+', '') -replace '[^\w]+', '_').Trim('_')).ToLower() + ".txt"
+    $destino = Join-Path $Pasta $nomeArq
+    if (Test-Path $destino) { Remove-Item $destino -Force }
+
+    $c = Combos $rel 3
+    foreach ($x in [OperV1]::Filhos($rel, "COMBOBOX")) {
+        $r = [OperV1]::Ret($x)
+        Log ("   combo: posição {0},{1} tamanho {2}x{3}, {4} item(ns), selecionado {5}, texto '{6}', habilitado {7}" -f `
+            $r.L, $r.T, ($r.R - $r.L), ($r.B - $r.T), [OperV1]::ContarCombo($x), [OperV1]::IndiceAtual($x), [OperV1]::LerTexto($x), [OperV1]::IsWindowEnabled($x))
+    }
+    Log ("   grupos: " + ((([OperV1]::ItensCombo($c[0])) | ForEach-Object { "'$_'" }) -join ', '))
+    Escolher $c[0] $Grupo "grupo de pesquisa"
+    $c = Combos $rel 3
+    Escolher $c[1] $pesquisa "nome da pesquisa"
+
+    # os filtros só ficam liberados com "Filtrar" marcado
+    $chk = [OperV1]::FilhoComTexto($rel, "BUTTON", "Filtrar")
+    if ($chk -eq [IntPtr]::Zero) { Print "filtrar"; throw "não achei a caixa Filtrar" }
+    # quem diz que deu certo é o combo "Campo" ficar habilitado (o Oper só libera os filtros com Filtrar marcado)
+    $c = Combos $rel 3
+    $campoCombo = $c[2]
+    if (-not [OperV1]::IsWindowEnabled($campoCombo)) {
+        Passo "marcando Filtrar"
+        [OperV1]::Clicar($chk)
+        if (-not (Tentar { [OperV1]::IsWindowEnabled($campoCombo) } 8)) {
+            Log ("   Filtrar marcado: {0}; campo habilitado: {1}" -f [OperV1]::Marcado($chk), [OperV1]::IsWindowEnabled($campoCombo))
+            if ([OperV1]::Marcado($chk)) { Print "filtrar"; throw "Filtrar marcado, mas o campo do filtro continua desabilitado" }
+            Log "marcar Filtrar: clicando com o mouse"
+            [OperV1]::CliqueReal($chk, 0)
+            if (-not (Tentar { [OperV1]::IsWindowEnabled($campoCombo) } 8)) { Print "filtrar"; throw "não consegui marcar Filtrar" }
+        }
+    }
+    Log ("   Filtrar marcado: {0}; campo do filtro habilitado: {1}" -f [OperV1]::Marcado($chk), [OperV1]::IsWindowEnabled($campoCombo))
+
+    $btnAplicar = [OperV1]::FilhoComTexto($rel, "BUTTON", "Aplicar")
+    if ($btnAplicar -eq [IntPtr]::Zero) { Print "aplicar"; throw "não achei o botão Aplicar" }
+    $listas = [OperV1]::Filhos($rel, "SysListView32")
+    if ($listas.Count -lt 1) { Print "lista_filtros"; throw "não achei a lista de filtros" }
+    $listaFiltros = $listas[0]
+
+    # Ao trocar a pesquisa o Oper pode manter os filtros da anterior: só aplica se a lista estiver vazia
+    $esperadas = 1 + $Regionais.Count
+    $existentes = [OperV1]::ItensLista($listaFiltros)
+    if ($existentes -eq $esperadas) {
+        Passo "filtros mantidos da pesquisa anterior ($existentes linhas)"
+    } elseif ($existentes -gt 0) {
+        Print "filtros_inesperados"
+        throw "a lista de filtros já tem $existentes linha(s); esperado 0 ou $esperadas"
+    } else {
+        # --- Período: de um ano atrás até hoje
+        $c = Combos $rel 3
+        Escolher $c[2] 'Período' 'campo do filtro'
+        $datas = Tentar { $d = [OperV1]::Filhos($rel, "SysDateTimePick32"); if ($d.Count -ge 2) { ,$d } } 15
+        if (-not $datas) { Print "sem_datas"; throw "as caixas de data do período não apareceram" }
+        $esperadoIni = $DataInicio.ToString("dd/MM/yyyy")
+        $esperadoFim = $DataFim.ToString("dd/MM/yyyy")
+        DigitarData $datas[0] $DataInicio "data inicial"
+        DigitarData $datas[1] $DataFim "data final"
+        Start-Sleep -Milliseconds 500
+        $antes = [OperV1]::ItensLista($listaFiltros)
+        ClicarConferindo $btnAplicar { [OperV1]::ItensLista($listaFiltros) -gt $antes } "Aplicar o período"
+        # confere o período que o Oper registrou na lista de filtros
+        $linhas = @([OperV1]::LinhasLista($listaFiltros))
+        $linhaPeriodo = $linhas | Where-Object { $_ -match '\d{2}/\d{2}/\d{4}' } | Select-Object -First 1
+        if ($linhaPeriodo) {
+            Log "   filtro: $linhaPeriodo"
+            if ($linhaPeriodo -notlike "*$esperadoIni*$esperadoFim*") { Print "periodo_errado"; throw "o Oper registrou o período errado: $linhaPeriodo" }
+        } else { Log "   (não consegui ler as datas na lista de filtros; confira no print)" }
+
+        # --- Regionais
+        foreach ($reg in $Regionais) {
+            $c = Combos $rel 3
+            Escolher $c[2] 'Regional $' 'campo do filtro'
+            $c = Tentar { $x = [OperV1]::Filhos($rel, "COMBOBOX"); if ($x.Count -ge 4 -and [OperV1]::IsWindowEnabled($x[3])) { ,$x } } 15
+            if (-not $c) { Print "sem_valor"; throw "o combo de valor da regional não ficou disponível" }
+            Escolher $c[3] $reg "valor do filtro"
+            $antes = [OperV1]::ItensLista($listaFiltros)
+            ClicarConferindo $btnAplicar { [OperV1]::ItensLista($listaFiltros) -gt $antes } "Aplicar a regional $reg"
+        }
+    }
+    Passo ("filtros aplicados: {0} linha(s) na lista de filtros" -f [OperV1]::ItensLista($listaFiltros))
+    foreach ($l in [OperV1]::LinhasLista($listaFiltros)) { Log "   filtro: $l" }
+    Print ("filtros_" + ($nomeArq -replace '\.txt$', ''))
+
+    Passo "Pesquisar"
+    $proc = [OperV1]::Processo($rel)
+    $tituloAntes = [OperV1]::Titulo($rel)
+    [OperV1]::Clicar([OperV1]::FilhoComTexto($rel, "BUTTON", "Pesquisar"))
+    # a janela continua com o resultado da pesquisa anterior até chegar o novo: espera o título mudar
+    $titulo = Tentar { TratarPopups $proc | Out-Null; $t = [OperV1]::Titulo($rel); if ($t -match 'registro' -and $t -ne $tituloAntes) { $t } } 600
+    if (-not $titulo) {
+        $titulo = [OperV1]::Titulo($rel)
+        if ($titulo -notmatch 'registro') { Print "pesquisa"; throw "a pesquisa não terminou em 10 minutos" }
+        Log "   o título não mudou (mesma quantidade de registros da pesquisa anterior?)"
+    }
+    Passo "resultado: $titulo"
+
+    Passo "Exportar Relatório"
+    [OperV1]::Clicar([OperV1]::FilhoComTexto($rel, "BUTTON", "Exportar Relatório"))
+    $dlg = Esperar {
+        TratarPopups $proc | Out-Null
+        $agora = @([OperV1]::JanelasDoProcesso($proc, "#32770")) | Where-Object { [OperV1]::JanelaDeArquivo($_) }
+        if ($agora) { @($agora)[0] }
+    } 60 "a janela de salvar"
+    Passo ("janela aberta: '" + [OperV1]::Titulo($dlg) + "'")
+    Start-Sleep -Seconds 1
+
+    # Preenche o caminho completo no campo "Nome" e clica em Salvar
+    $ok = [OperV1]::PreencherSalvar($dlg, $destino)
+    if ($ok) { Passo "salvar: nome preenchido e Salvar clicado"; Start-Sleep -Seconds 3 }
+    if (-not $ok -or [OperV1]::IsWindowVisible($dlg)) {
+        # plano B: pelo teclado (cola o caminho no campo do nome e confirma)
+        Passo "salvar: usando o teclado"
+        Print "salvar"
+        [System.Windows.Forms.Clipboard]::SetText($destino)
+        [OperV1]::SetForegroundWindow($dlg) | Out-Null
+        Start-Sleep -Milliseconds 500
+        [System.Windows.Forms.SendKeys]::SendWait("%n")       # Alt+N = campo "Nome"
+        Start-Sleep -Milliseconds 300
+        [System.Windows.Forms.SendKeys]::SendWait("^a")
+        [System.Windows.Forms.SendKeys]::SendWait("^v")
+        Start-Sleep -Milliseconds 500
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    }
+
+    Esperar { if ((Test-Path $destino) -and (Get-Item $destino).Length -gt 0) { $true } } 300 "o arquivo $nomeArq" | Out-Null
+    # espera o tamanho parar de mudar
+    do { $t1 = (Get-Item $destino).Length; Start-Sleep -Seconds 2; $t2 = (Get-Item $destino).Length } while ($t1 -ne $t2)
+    Passo ("exportado: $destino ({0:N0} bytes)" -f $t2)
+
+    # Mensagem "Arquivo ... gerado !": confirma
+    Tentar { (TratarPopups $proc) -gt 0 } 10 | Out-Null
+}
+
+# ------------------------------------------------------------------ principal
+if (Test-Path $log) { Remove-Item $log -Force }
+if (Test-Path $status) { Remove-Item $status -Force }
+Get-ChildItem $Pasta -Filter "oper_*.png" -ErrorAction SilentlyContinue | Remove-Item -Force
+
+try {
+    Passo "máquina: $env:COMPUTERNAME"
+    $principal = AbrirOperLogado
+    $rel = AbrirRelatorios $principal
+    foreach ($p in $Pesquisas) {
+        Passo "=== pesquisa: $p ==="
+        ExtrairPesquisa $rel $p
+    }
+    Set-Content -Path $status -Value "OK" -Encoding UTF8
+    Passo "concluído"
+}
+catch {
+    $msg = "ERRO na etapa '$($script:etapa)': $($_.Exception.Message)"
+    Passo $msg
+    Print "erro"
+    Set-Content -Path $status -Value $msg -Encoding UTF8
+    exit 1
+}
