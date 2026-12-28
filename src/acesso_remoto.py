@@ -41,6 +41,8 @@ AIRFLOW_HOME = os.getenv('AIRFLOW_HOME') or os.path.expanduser('~/airflow')
 BASE = os.path.join(AIRFLOW_HOME, 'acesso_remoto')          # perfil do navegador, prints, pastas compartilhadas
 PORTAL_URL = 'https://acessodigitalforn.neoenergia.com/logon/LogonPoint/tmindex.html'
 RESOLUCAO = '1600x900'
+SENHA_EXPIRADA = ('SENHA EXPIRADA: {onde} pediu a troca da senha da rede. Troque a senha e atualize a '
+                  'Variable remoto_password no Airflow antes de rodar de novo.')
 TEMPO_MAX_INICIO = 4 * 60          # o script remoto precisa criar o log dentro deste tempo
 
 # Depois de conectar: espera, confirma a mensagem de aviso com Enter, espera a área de trabalho
@@ -176,6 +178,17 @@ def baixar_rdps(cfg, tg, favoritos, capturas):
                 """Olha a tela uma vez e faz a ação que couber. Devolve True ao chegar nos Favoritos."""
                 if primeiro.count() and primeiro.first.is_visible():
                     return True
+
+                # telas de senha expirada (Microsoft ou NetScaler): para na hora, sem tentar de novo
+                expirou = page.get_by_text(re.compile(
+                    r'password (has |is )?expired|update your password|senha (expirou|expirada|est[aá] expirada|venceu)'
+                    r'|atualiz(e|ar) (a )?sua senha', re.I))
+                if visivel('#currentPassword') or visivel('#newPassword') \
+                        or (expirou.count() and expirou.first.is_visible()):
+                    page.screenshot(path=os.path.join(capturas, '00_senha_expirada.png'))
+                    erro = SENHA_EXPIRADA.format(onde='o login do portal')
+                    tg.msg(erro)
+                    raise RuntimeError(erro)
 
                 if visivel('#login') and visivel('#passwd') and 'netscaler' not in feito:
                     log('NetScaler: usuário e senha')
@@ -337,6 +350,9 @@ class SessaoRdp:
         for _ in range(30):
             time.sleep(1)
             if self.rdp.poll() is not None:
+                with open(self.log_rdp.name, errors='replace') as f:
+                    if re.search(r'PASSWORD_(CERTAINLY_)?EXPIRED|PASSWORD_MUST_CHANGE', f.read()):
+                        raise RuntimeError(SENHA_EXPIRADA.format(onde='o Windows remoto'))
                 raise RuntimeError('o xfreerdp fechou ao conectar (veja xfreerdp.log nas capturas)')
             r = self.x('xdotool', 'search', '--onlyvisible', '--class', 'freerdp')
             if r.stdout.strip():

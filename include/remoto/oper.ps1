@@ -250,6 +250,13 @@ public static class OperV1 {
         AttachThreadInput(eu, t, false);
     }
 
+    // Todas as janelas visíveis de um processo, de qualquer classe
+    public static List<IntPtr> TodasDoProcesso(uint pid) {
+        var r = new List<IntPtr>();
+        EnumWindows(delegate(IntPtr h, IntPtr l) { if (IsWindowVisible(h) && Processo(h) == pid) r.Add(h); return true; }, IntPtr.Zero);
+        return r;
+    }
+
     // ---- Campo de senha e foco ----
     [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
@@ -473,6 +480,8 @@ $PAPEL_ITEM_MENU = 12
 $PAPEL_BOTAO = 43
 $script:etapa = "início"
 $script:nPrint = 0
+$script:adiar = $false
+$script:pendentes = @()
 
 function Passo([string]$t) {
     $script:etapa = $t
@@ -481,8 +490,19 @@ function Passo([string]$t) {
 
 function Log([string]$t) {
     $linha = (Get-Date -Format "dd/MM/yyyy HH:mm:ss") + "  " + $t
+    # cada gravação na pasta compartilhada leva de 2 a 4 s: durante o login guarda na memória
+    if ($script:adiar) { $script:pendentes += $linha; return }
     Write-Host $linha
     try { Add-Content -Path $log -Value $linha -Encoding UTF8 } catch {}
+}
+
+function SoltarLog {
+    # grava de uma vez o que ficou guardado na memória
+    $script:adiar = $false
+    $l = $script:pendentes; $script:pendentes = @()
+    if ($l.Count -eq 0) { return }
+    Write-Host ($l -join "`r`n")
+    try { Add-Content -Path $log -Value $l -Encoding UTF8 } catch {}
 }
 
 function Print([string]$nome) {
@@ -542,6 +562,7 @@ function PreencherSenha($login, [string]$senha) {
     # Tenta três formas e confere pelo número de caracteres. Devolve $true só com a senha completa no campo.
     foreach ($modo in "mensagens", "texto direto", "teclado") {
         Passo "login: senha ($modo)"
+        if (-not [OperV1]::Utilizavel($login)) { Log "   a tela de login sumiu"; return $false }
         $frente = [OperV1]::TrazerParaFrente($login)
         $campo = AcharCampoSenha $login
         if ($campo -eq [IntPtr]::Zero) { Log "   campo de senha não encontrado"; Start-Sleep -Seconds 2; continue }
@@ -573,56 +594,147 @@ function PreencherSenha($login, [string]$senha) {
     return $false
 }
 
+$AVISO_EXPIRADA = "SENHA EXPIRADA: {0}. Troque a senha da rede e atualize a Variable remoto_password no Airflow antes de rodar de novo"
+
+function VerificarValidade([string]$usuario) {
+    # Consulta no domínio até quando vale a senha da rede. Se a consulta falhar, só registra e segue.
+    $expirada = $null
+    try {
+        if ($usuario -notmatch '^[\w.\-]+$') { return }
+        $b = New-Object System.DirectoryServices.DirectorySearcher("(&(objectCategory=person)(sAMAccountName=$usuario))")
+        $b.ClientTimeout = [TimeSpan]::FromSeconds(20)
+        [void]$b.PropertiesToLoad.Add("msDS-UserPasswordExpiryTimeComputed")
+        $r = $b.FindOne()
+        if (-not $r -or $r.Properties["msds-userpasswordexpirytimecomputed"].Count -eq 0) { Log "   validade da senha: não informada pelo domínio"; return }
+        $expirada = TextoValidade ([long]$r.Properties["msds-userpasswordexpirytimecomputed"][0])
+    } catch { Log "   validade da senha: não consegui consultar o domínio ($($_.Exception.Message))" }
+    if ($expirada) { throw ($AVISO_EXPIRADA -f $expirada) }
+}
+
+function TextoValidade([long]$v) {
+    # Registra a validade e devolve um texto só quando a senha já não vale
+    if ($v -eq 0) { return "o domínio exige a troca da senha no próximo login" }
+    if ($v -eq [long]::MaxValue) { Log "   validade da senha: não expira"; return }
+    $d = [datetime]::FromFileTime($v)
+    if ($d -lt (Get-Date)) { return "venceu em " + $d.ToString("dd/MM/yyyy HH:mm") }
+    Log ("   validade da senha: até " + $d.ToString("dd/MM/yyyy HH:mm"))
+}
+
+function VerificarAvisoExpirada([int]$idOper) {
+    # Alguma janela do Oper (mensagem ou tela de troca) fala em senha expirada?
+    foreach ($h in [OperV1]::TodasDoProcesso($idOper)) {
+        $tit = [OperV1]::Titulo($h)
+        if ($tit -like "*Acesso ao GSE.Oper*" -or $tit -like "*GSE.Oper - Rede Neo*") { continue }
+        $txt = ((@($tit) + @([OperV1]::Filhos($h, "STATIC") | ForEach-Object { [OperV1]::Titulo($_) })) -join " ") -replace '\s+', ' '
+        if ($txt -match 'senha.*(expir|vencid|venceu)|(expir|vencid|venceu).*senha|(alterar|altera..o|trocar|troca) (a |de |da )?(sua )?senha|password.*expired') {
+            SoltarLog
+            Print "senha_expirada"
+            throw ($AVISO_EXPIRADA -f "o Oper mostrou '$($txt.Trim())'")
+        }
+    }
+}
+
+function DiagnosticoOper([int]$idOper, [datetime]$desde) {
+    # A tela de login sumiu: registra se o Oper fechou e o que o Windows anotou sobre isso
+    try {
+        $p = Get-Process -Id $idOper -ErrorAction SilentlyContinue
+        Log ("   processo do Oper ({0}): {1}" -f $idOper, $(if ($p) { "ainda aberto" } else { "encerrado" }))
+        Get-EventLog -LogName Application -EntryType Error -After $desde -Newest 20 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -like "*Oper.exe*" } | Select-Object -First 3 | ForEach-Object {
+                $m = ($_.Message -replace '\s+', ' ')
+                Log ("   evento do Windows ({0}): {1}" -f $_.Source, $m.Substring(0, [Math]::Min(700, $m.Length)))
+            }
+    } catch { Log "   sem acesso aos eventos do Windows: $_" }
+}
+
+function PreencherUsuario($login, [string]$usuario) {
+    $campo = [OperV1]::JanelaMsaa($login, 42, "Usuário")
+    if (-not [OperV1]::Utilizavel($campo)) {
+        # pela posição: o primeiro campo que não é de senha
+        $campo = [IntPtr]::Zero
+        foreach ($e in [OperV1]::Filhos($login, "EDIT")) { if (-not [OperV1]::CampoSenha($e)) { $campo = $e; break } }
+    }
+    if ($campo -eq [IntPtr]::Zero) { Log "   campo de usuário não encontrado"; return $false }
+    if ([OperV1]::LerTexto($campo) -ne $usuario) {
+        [OperV1]::Texto($campo, "")
+        [OperV1]::Digitar($campo, $usuario)
+    }
+    $lido = [OperV1]::LerTexto($campo)
+    Log "   usuário no campo: '$lido'"
+    return ($lido -eq $usuario)
+}
+
+function PreencherLogin([string]$usuario, [string]$senha) {
+    # Abre o Oper e preenche o login. Se a tela sumir no meio, abre de novo (até 3 vezes).
+    # Isso não gasta tentativa de senha: o Conectar só é clicado depois, com tudo preenchido.
+    for ($vez = 1; $vez -le 3; $vez++) {
+        $inicio = Get-Date
+        Passo "login: abertura $vez de 3"
+        $sessao = (Get-Process -Id $PID).SessionId
+        $nome = [IO.Path]::GetFileNameWithoutExtension($Programa)
+        $aberto = @(Get-Process -Name $nome -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessao })
+        if ($aberto.Count -eq 0) {
+            Passo "abrindo o Oper ($Programa)"
+            Start-Process -FilePath $Programa -WorkingDirectory (Split-Path $Programa)
+        }
+        Passo "esperando a tela de login"
+        $login = Esperar { $h = [OperV1]::Janela("Acesso ao GSE.Oper"); if ($h -ne [IntPtr]::Zero) { $h } } 90 "tela de login do Oper"
+        $idOper = [int][OperV1]::Processo($login)
+        $script:adiar = $true
+        [OperV1]::MinimizarConsole()
+        Start-Sleep -Seconds 2
+        foreach ($e in [OperV1]::Filhos($login, "EDIT")) {
+            $r = [OperV1]::Ret($e)
+            Log ("   campo: posição {0},{1}, {2} caractere(s), senha: {3}, habilitado: {4}" -f $r.L, $r.T,
+                 [OperV1]::TamanhoTexto($e), [OperV1]::CampoSenha($e), [OperV1]::IsWindowEnabled($e))
+        }
+
+        # na 2a abertura inverte a ordem, para o caso de o usuário preenchido é que fecha a tela
+        $okSenha = $false; $okUsu = $false
+        $ordem = if ($vez -eq 2) { "senha", "usuário" } else { "usuário", "senha" }
+        foreach ($c in $ordem) {
+            if ($c -eq "senha") { $okSenha = PreencherSenha $login $senha }
+            else { Passo "login: usuário"; $okUsu = PreencherUsuario $login $usuario }
+            Start-Sleep -Milliseconds 500
+            $viva = [OperV1]::Utilizavel($login)
+            Log "   tela de login aberta depois de preencher ${c}: $viva"
+            if (-not $viva) { break }
+        }
+        if ($viva -and $okUsu -and $okSenha) { return $login }
+        if ($viva) { SoltarLog; Print "login_senha"; throw "não consegui preencher usuário e senha no Oper (veja oper.log e o print login_senha)" }
+        VerificarAvisoExpirada $idOper
+        DiagnosticoOper $idOper $inicio
+        SoltarLog
+        Print "login_sumiu"
+        Start-Sleep -Seconds 5
+    }
+    throw "a tela de login do Oper fechou sozinha nas 3 aberturas (veja o motivo no oper.log)"
+}
+
 function AbrirOperLogado {
     $principal = [OperV1]::Janela("GSE.Oper - Rede Neo")
     if ($principal -ne [IntPtr]::Zero -and [OperV1]::Titulo($principal) -like "*Servidor:*") {
         Passo "Oper já aberto e logado"
         return $principal
     }
-    if ($principal -eq [IntPtr]::Zero -and [OperV1]::Janela("Acesso ao GSE.Oper") -eq [IntPtr]::Zero) {
-        Passo "abrindo o Oper ($Programa)"
-        Start-Process -FilePath $Programa -WorkingDirectory (Split-Path $Programa)
-    }
-    Passo "esperando a tela de login"
-    $login = Esperar { $h = [OperV1]::Janela("Acesso ao GSE.Oper"); if ($h -ne [IntPtr]::Zero) { $h } } 90 "tela de login do Oper"
-    Start-Sleep -Seconds 1
-    [OperV1]::MinimizarConsole()
-
+    # lê antes de abrir o Oper, para não demorar com a tela de login aberta
     Passo "lendo usuário e senha"
     $usuario, $senha = LerLogin
-
-    # Campos pelo nome (MSAA); se não achar, pela posição (de cima para baixo: usuário, senha)
-    $campos = [OperV1]::Filhos($login, "EDIT")
-    foreach ($e in $campos) {
-        $r = [OperV1]::Ret($e)
-        Log ("   campo: classe {0}, posição {1},{2}, {3} caractere(s), senha: {4}, habilitado: {5}" -f [OperV1]::Classe($e), $r.L, $r.T,
-             [OperV1]::TamanhoTexto($e), [OperV1]::CampoSenha($e), [OperV1]::IsWindowEnabled($e))
-    }
-    $campoUsu = [OperV1]::JanelaMsaa($login, 42, "Usuário")
-    if ($campoUsu -eq [IntPtr]::Zero -and $campos.Count -ge 2) { $campoUsu = $campos[0] }
-    if ($campoUsu -eq [IntPtr]::Zero) { Print "login"; throw "não achei o campo de usuário" }
-
-    Passo "login: usuário"
-    if ([OperV1]::LerTexto($campoUsu) -ne $usuario) {
-        [OperV1]::Texto($campoUsu, "")
-        [OperV1]::Digitar($campoUsu, $usuario)
-    }
-    Log ("   usuário no campo: '{0}'" -f [OperV1]::LerTexto($campoUsu))
-
-    $preenchida = PreencherSenha $login $senha
+    VerificarValidade $usuario
+    $login = PreencherLogin $usuario $senha
     $senha = $null
-    # sem a senha completa nem clica em Conectar: tentativa inválida conta para o bloqueio do usuário AMER
-    if (-not $preenchida) { Print "login_senha"; throw "não consegui preencher a senha no Oper (veja oper.log e o print login_senha)" }
 
     Passo "login: Conectar"
     $procOper = [OperV1]::Processo($login)
     [OperV1]::AcaoMsaa($login, $PAPEL_BOTAO, "Conectar")
+    SoltarLog
 
     # espera a janela principal; se o Oper mostrar uma mensagem (senha errada etc.), para com o texto dela
     $fim = (Get-Date).AddSeconds(120)
     while ($true) {
         $h = [OperV1]::Janela("GSE.Oper - Rede Neo")
         if ($h -ne [IntPtr]::Zero -and [OperV1]::Titulo($h) -like "*Servidor:*" -and [OperV1]::Janela("Acesso ao GSE.Oper") -eq [IntPtr]::Zero) { break }
+        VerificarAvisoExpirada ([int]$procOper)
         $msgs = [OperV1]::JanelasDoProcesso($procOper, "#32770")
         if ($msgs.Count -gt 0) {
             $m = $msgs[0]
@@ -649,7 +761,7 @@ function AbrirOperLogado {
             Print "login_mensagem"
             throw ("o Oper mostrou a mensagem '{0}': {1}" -f $tit, $txt1)
         }
-        if ((Get-Date) -gt $fim) { Print "login"; throw "tempo esgotado esperando o Oper concluir o login" }
+        if ((Get-Date) -gt $fim) { DiagnosticoOper ([int]$procOper) (Get-Date).AddMinutes(-4); Print "login"; throw "tempo esgotado esperando o Oper concluir o login" }
         Start-Sleep -Milliseconds 500
     }
     Passo "login concluído"
@@ -917,6 +1029,7 @@ try {
     Passo "concluído"
 }
 catch {
+    SoltarLog
     $msg = "ERRO na etapa '$($script:etapa)': $($_.Exception.Message)"
     Passo $msg
     Print "erro"
