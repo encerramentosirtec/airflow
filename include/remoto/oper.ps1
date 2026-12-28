@@ -243,6 +243,47 @@ public static class OperV1 {
         AttachThreadInput(eu, t, false);
     }
 
+    // ---- Campo de senha e foco ----
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h, int i);
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
+        public int cbSize; public int flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO g);
+
+    // Campo mascarado (ES_PASSWORD ou caractere de senha definido)?
+    public static bool CampoSenha(IntPtr h) {
+        return (GetWindowLong(h, -16) & 0x20) != 0 || Int(SendMessage(h, 0x00D2, IntPtr.Zero, IntPtr.Zero)) != 0;  // EM_GETPASSWORDCHAR
+    }
+    public static bool SomenteLeitura(IntPtr h) { return (GetWindowLong(h, -16) & 0x800) != 0; }                    // ES_READONLY
+    public static bool Utilizavel(IntPtr h) { return h != IntPtr.Zero && IsWindow(h) && IsWindowVisible(h); }
+    // Minimiza a janela preta do próprio script: ela abre por cima do Oper e fica com o teclado
+    public static void MinimizarConsole() { IntPtr c = GetConsoleWindow(); if (c != IntPtr.Zero) ShowWindow(c, 6); }
+    // Traz a janela para frente e confere se veio (o Windows pode recusar o SetForegroundWindow)
+    public static bool TrazerParaFrente(IntPtr janela) {
+        IntPtr alvo = GetAncestor(janela, 2);
+        for (int k = 0; k < 5; k++) {
+            IntPtr atual = GetForegroundWindow();
+            if (atual == alvo) return true;
+            uint p; uint t = GetWindowThreadProcessId(atual, out p); uint eu = GetCurrentThreadId();
+            bool junto = t != 0 && t != eu && AttachThreadInput(eu, t, true);
+            BringWindowToTop(alvo); SetForegroundWindow(alvo);
+            if (junto) AttachThreadInput(eu, t, false);
+            Thread.Sleep(300);
+        }
+        return GetForegroundWindow() == alvo;
+    }
+    // O teclado está mesmo neste campo? (janela na frente e foco no campo)
+    public static bool ComFoco(IntPtr campo) {
+        if (GetForegroundWindow() != GetAncestor(campo, 2)) return false;
+        uint p; var g = new GUITHREADINFO(); g.cbSize = Marshal.SizeOf(typeof(GUITHREADINFO));
+        return GetGUIThreadInfo(GetWindowThreadProcessId(campo, out p), ref g) && g.hwndFocus == campo;
+    }
+
     // Controle descendente com o id informado
     public static IntPtr PorId(IntPtr pai, int id) {
         IntPtr achou = IntPtr.Zero;
@@ -483,6 +524,50 @@ function LerLogin {
     return @($u, $s)
 }
 
+function AcharCampoSenha($login) {
+    # Procura de novo a cada chamada: o Oper pode recriar o campo, e a referência antiga deixa de valer.
+    # Só aceita campo visível e mascarado: a senha nunca vai para um campo onde apareceria nos prints.
+    $c = [OperV1]::JanelaMsaa($login, 42, "Senha")
+    if ([OperV1]::Utilizavel($c) -and [OperV1]::CampoSenha($c)) { return $c }
+    foreach ($e in [OperV1]::Filhos($login, "EDIT")) { if ([OperV1]::CampoSenha($e)) { return $e } }
+    return [IntPtr]::Zero
+}
+
+function PreencherSenha($login, [string]$senha) {
+    # Tenta três formas e confere pelo número de caracteres. Devolve $true só com a senha completa no campo.
+    foreach ($modo in "mensagens", "texto direto", "teclado") {
+        Passo "login: senha ($modo)"
+        $frente = [OperV1]::TrazerParaFrente($login)
+        $campo = AcharCampoSenha $login
+        if ($campo -eq [IntPtr]::Zero) { Log "   campo de senha não encontrado"; Start-Sleep -Seconds 2; continue }
+        # clique de verdade: sai do campo usuário e entra no da senha, como uma pessoa faria
+        if ($frente) {
+            [OperV1]::CliqueReal($campo, 0)
+            Start-Sleep -Milliseconds 700
+            $campo = AcharCampoSenha $login
+            if ($campo -eq [IntPtr]::Zero) { Log "   o campo de senha sumiu depois do clique"; continue }
+        }
+        Log ("   Oper na frente: {0}, foco no campo: {1}, habilitado: {2}, somente leitura: {3}" -f $frente,
+             [OperV1]::ComFoco($campo), [OperV1]::IsWindowEnabled($campo), [OperV1]::SomenteLeitura($campo))
+
+        [OperV1]::Texto($campo, "")
+        if ($modo -eq "mensagens") { [OperV1]::Digitar($campo, $senha) }
+        elseif ($modo -eq "texto direto") { [OperV1]::Texto($campo, $senha) }
+        else {
+            # sem o foco confirmado não digita: a senha iria para outra janela
+            if (-not [OperV1]::ComFoco($campo)) { Log "   sem foco no campo, não digitei"; continue }
+            $esc = ($senha.ToCharArray() | ForEach-Object { if ('+^%~(){}[]'.Contains([string]$_)) { "{$_}" } else { [string]$_ } }) -join ''
+            [System.Windows.Forms.SendKeys]::SendWait($esc)
+            $esc = $null
+        }
+        Start-Sleep -Milliseconds 500
+        $n = [OperV1]::TamanhoTexto($campo)
+        Log "   senha: $n caractere(s) no campo (esperado $($senha.Length))"
+        if ($n -eq $senha.Length) { return $true }
+    }
+    return $false
+}
+
 function AbrirOperLogado {
     $principal = [OperV1]::Janela("GSE.Oper - Rede Neo")
     if ($principal -ne [IntPtr]::Zero -and [OperV1]::Titulo($principal) -like "*Servidor:*") {
@@ -496,6 +581,7 @@ function AbrirOperLogado {
     Passo "esperando a tela de login"
     $login = Esperar { $h = [OperV1]::Janela("Acesso ao GSE.Oper"); if ($h -ne [IntPtr]::Zero) { $h } } 90 "tela de login do Oper"
     Start-Sleep -Seconds 1
+    [OperV1]::MinimizarConsole()
 
     Passo "lendo usuário e senha"
     $usuario, $senha = LerLogin
@@ -504,13 +590,12 @@ function AbrirOperLogado {
     $campos = [OperV1]::Filhos($login, "EDIT")
     foreach ($e in $campos) {
         $r = [OperV1]::Ret($e)
-        Log ("   campo: classe {0}, posição {1},{2}, {3} caractere(s)" -f [OperV1]::Classe($e), $r.L, $r.T, [OperV1]::TamanhoTexto($e))
+        Log ("   campo: classe {0}, posição {1},{2}, {3} caractere(s), senha: {4}, habilitado: {5}" -f [OperV1]::Classe($e), $r.L, $r.T,
+             [OperV1]::TamanhoTexto($e), [OperV1]::CampoSenha($e), [OperV1]::IsWindowEnabled($e))
     }
     $campoUsu = [OperV1]::JanelaMsaa($login, 42, "Usuário")
-    $campoSen = [OperV1]::JanelaMsaa($login, 42, "Senha")
     if ($campoUsu -eq [IntPtr]::Zero -and $campos.Count -ge 2) { $campoUsu = $campos[0] }
-    if ($campoSen -eq [IntPtr]::Zero -and $campos.Count -ge 2) { $campoSen = $campos[1] }
-    if ($campoUsu -eq [IntPtr]::Zero -or $campoSen -eq [IntPtr]::Zero) { Print "login"; throw "não achei os campos de usuário e senha" }
+    if ($campoUsu -eq [IntPtr]::Zero) { Print "login"; throw "não achei o campo de usuário" }
 
     Passo "login: usuário"
     if ([OperV1]::LerTexto($campoUsu) -ne $usuario) {
@@ -519,24 +604,10 @@ function AbrirOperLogado {
     }
     Log ("   usuário no campo: '{0}'" -f [OperV1]::LerTexto($campoUsu))
 
-    Passo "login: senha"
-    [OperV1]::Texto($campoSen, "")
-    [OperV1]::Digitar($campoSen, $senha)
-    $n = [OperV1]::TamanhoTexto($campoSen)
-    Log "   senha: $n caractere(s) no campo (esperado $($senha.Length))"
-    if ($n -ne $senha.Length) {
-        # plano B: foco no campo e digitação pelo teclado
-        Passo "login: senha pelo teclado"
-        [OperV1]::Texto($campoSen, "")
-        [OperV1]::Focar($login, $campoSen)
-        Start-Sleep -Milliseconds 300
-        $esc = ($senha.ToCharArray() | ForEach-Object { if ('+^%~(){}[]'.Contains([string]$_)) { "{$_}" } else { [string]$_ } }) -join ''
-        [System.Windows.Forms.SendKeys]::SendWait($esc)
-        $esc = $null
-        Start-Sleep -Milliseconds 300
-        Log ("   senha: {0} caractere(s) no campo" -f [OperV1]::TamanhoTexto($campoSen))
-    }
+    $preenchida = PreencherSenha $login $senha
     $senha = $null
+    # sem a senha completa nem clica em Conectar: tentativa inválida conta para o bloqueio do usuário AMER
+    if (-not $preenchida) { Print "login_senha"; throw "não consegui preencher a senha no Oper (veja oper.log e o print login_senha)" }
 
     Passo "login: Conectar"
     $procOper = [OperV1]::Processo($login)
