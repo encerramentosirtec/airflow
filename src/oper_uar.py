@@ -21,14 +21,16 @@ TEMPO_MAX_SCRIPT = 20 * 60          # o oper.ps1 leva ~2 min; folga para pesquis
 
 # Roda pelo Executar (Win+R) na máquina remota. Copia o script para o %TEMP% antes de rodar:
 # scripts direto da rede (\\tsclient) podem ser bloqueados pela política de execução.
+# A saída do PowerShell vai para saida.txt: é onde aparece o erro se o script nem começar.
+# O Executar aceita no máximo 259 caracteres.
 COMANDO_OPER = ('cmd /c copy /y \\\\tsclient\\remoto\\oper.ps1 "%TEMP%\\oper.ps1" >nul & '
-                'powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\oper.ps1" -Pasta \\\\tsclient\\remoto')
+                'powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\oper.ps1" -Pasta \\\\tsclient\\remoto >\\\\tsclient\\remoto\\saida.txt 2>&1')
 
 
-def _ultimas_linhas(caminho, n=10):
+def _ultimas_linhas(caminho, n=10, codificacao='utf-8-sig'):
     if not os.path.exists(caminho):
         return []
-    with open(caminho, encoding='utf-8-sig', errors='replace') as f:
+    with open(caminho, encoding=codificacao, errors='replace') as f:
         return f.read().strip().splitlines()[-n:]
 
 
@@ -66,15 +68,19 @@ def extrair_uar_oper(**_):
 
     # guarda o log e os prints do script junto com as capturas
     for nome in os.listdir(pasta):
-        if nome == 'oper.log' or (nome.startswith('oper_') and nome.endswith('.png')):
+        if nome in ('oper.log', 'saida.txt') or (nome.startswith('oper_') and nome.endswith('.png')):
             shutil.copy(os.path.join(pasta, nome), capturas)
     ar.log(f'Status do Oper: {status}')
     for linha in _ultimas_linhas(os.path.join(pasta, 'oper.log'), 40):
         print('   oper.log | ' + linha)
+    saida = _ultimas_linhas(os.path.join(pasta, 'saida.txt'), 20, 'cp850')   # página de código do cmd
+    if status != 'OK':
+        for linha in saida:
+            print('   saida.txt | ' + linha)
 
     if status != 'OK':
         resumo = f'Extração UAR (Oper): {status or "sem resposta do script (tempo esgotado)"}'
-        ultimas = _ultimas_linhas(os.path.join(pasta, 'oper.log'), 8)
+        ultimas = _ultimas_linhas(os.path.join(pasta, 'oper.log'), 8) or saida[-8:]
         if ultimas:
             resumo += '\n\nÚltimos passos do script:\n' + '\n'.join(ultimas)
         tg.msg(resumo)

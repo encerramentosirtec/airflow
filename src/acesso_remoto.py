@@ -41,6 +41,7 @@ AIRFLOW_HOME = os.getenv('AIRFLOW_HOME') or os.path.expanduser('~/airflow')
 BASE = os.path.join(AIRFLOW_HOME, 'acesso_remoto')          # perfil do navegador, prints, pastas compartilhadas
 PORTAL_URL = 'https://acessodigitalforn.neoenergia.com/logon/LogonPoint/tmindex.html'
 RESOLUCAO = '1600x900'
+TEMPO_MAX_INICIO = 4 * 60          # o script remoto precisa criar o log dentro deste tempo
 
 # Depois de conectar: espera, confirma a mensagem de aviso com Enter, espera a área de trabalho
 PASSOS_POS_CONEXAO = 'esperar 25; print conectou; tecla Return; esperar 40; print area_de_trabalho'
@@ -211,11 +212,9 @@ def baixar_rdps(cfg, tg, favoritos, capturas):
 
                 if visivel('#idRichContext_DisplaySign') and not estado['numero_enviado']:
                     numero = page.inner_text('#idRichContext_DisplaySign').strip()
-                    img = os.path.join(capturas, '00_aprovacao.png')
-                    page.screenshot(path=img)
                     aviso = f'Login no portal Neoenergia: aprove no app digitando {numero}'
                     log(aviso)
-                    tg.foto(img, aviso)
+                    tg.msg(aviso)
                     estado['numero_enviado'] = True
                     estado['ultima_acao'] = time.time()
                     return False
@@ -403,6 +402,7 @@ def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
     caminho_log = os.path.join(pasta, arquivo_log)
     fim = time.time() + limite
     avisou_parado = False
+    limite_inicio = time.time() + TEMPO_MAX_INICIO
     while time.time() < fim:
         if not sessao.viva():
             raise RuntimeError('a sessão RDP fechou antes do script terminar')
@@ -415,6 +415,9 @@ def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
             time.sleep(2)  # garante que terminou de gravar
             with open(caminho, encoding='utf-8-sig', errors='replace') as f:
                 return f.read().strip()
+        # nem começou: não adianta esperar o tempo todo
+        if time.time() > limite_inicio and not os.path.exists(caminho_log):
+            return f'ERRO: o script remoto não começou em {TEMPO_MAX_INICIO // 60} min (não criou o {arquivo_log})'
         time.sleep(5)
     return None
 

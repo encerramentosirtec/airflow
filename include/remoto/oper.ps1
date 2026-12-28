@@ -24,6 +24,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (-not (Test-Path -LiteralPath $Pasta)) {
+    # sessão sem a pasta compartilhada (teste rodando direto na máquina): usa a pasta do script
+    Write-Host "Pasta $Pasta não encontrada, usando $PSScriptRoot"
+    $Pasta = $PSScriptRoot
+}
+$log = Join-Path $Pasta "oper.log"
+$status = Join-Path $Pasta "oper.status"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -250,7 +257,7 @@ public static class OperV1 {
     [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
-    [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO {
+    [StructLayout(LayoutKind.Sequential)] public struct GUITHREADINFO {
         public int cbSize; public int flags; public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; public RECT rcCaret;
     }
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint tid, ref GUITHREADINFO g);
@@ -455,17 +462,15 @@ public static class OperV1 {
     }
 }
 '@
-Add-Type -TypeDefinition $cs -ReferencedAssemblies Accessibility
+try { Add-Type -TypeDefinition $cs -ReferencedAssemblies Accessibility }
+catch {
+    # falha antes do bloco principal: avisa o Airflow em vez de deixá-lo esperando
+    Set-Content -Path $status -Value "ERRO ao preparar o script: $_" -Encoding UTF8
+    throw
+}
 
 $PAPEL_ITEM_MENU = 12
 $PAPEL_BOTAO = 43
-if (-not (Test-Path -LiteralPath $Pasta)) {
-    # sessão sem a pasta compartilhada (teste rodando direto na máquina): usa a pasta do script
-    Write-Host "Pasta $Pasta não encontrada, usando $PSScriptRoot"
-    $Pasta = $PSScriptRoot
-}
-$log = Join-Path $Pasta "oper.log"
-$status = Join-Path $Pasta "oper.status"
 $script:etapa = "início"
 $script:nPrint = 0
 
