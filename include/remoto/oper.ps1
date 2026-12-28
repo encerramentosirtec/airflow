@@ -480,6 +480,7 @@ $PAPEL_ITEM_MENU = 12
 $PAPEL_BOTAO = 43
 $script:etapa = "início"
 $script:nPrint = 0
+$script:ultimoPrint = [datetime]::MinValue
 $script:adiar = $false
 $script:pendentes = @()
 
@@ -516,6 +517,7 @@ function Print([string]$nome) {
         $arq = Join-Path $Pasta ("oper_{0:D2}_{1}.png" -f $script:nPrint, $nome)
         $bmp.Save($arq, [System.Drawing.Imaging.ImageFormat]::Png)
         $g.Dispose(); $bmp.Dispose()
+        $script:ultimoPrint = Get-Date
         Log "print salvo: $arq"
     } catch { Log "não consegui salvar o print: $_" }
 }
@@ -759,6 +761,9 @@ function AbrirOperLogado {
                 throw "o Oper está aberto com este login por outra pessoa (usuário do Windows '$outro'); não derrubei. Mensagem: $txt1. Para derrubar mesmo assim, rode com -ForcarLogin"
             }
             Print "login_mensagem"
+            if ($txt1 -match 'bloquead') {
+                throw "USUÁRIO BLOQUEADO NO OPER. Redefina a senha pela tela do Oper ou peça o desbloqueio ao suporte antes de rodar de novo"
+            }
             throw ("o Oper mostrou a mensagem '{0}': {1}" -f $tit, $txt1)
         }
         if ((Get-Date) -gt $fim) { DiagnosticoOper ([int]$procOper) (Get-Date).AddMinutes(-4); Print "login"; throw "tempo esgotado esperando o Oper concluir o login" }
@@ -1032,7 +1037,8 @@ catch {
     SoltarLog
     $msg = "ERRO na etapa '$($script:etapa)': $($_.Exception.Message)"
     Passo $msg
-    Print "erro"
+    # a etapa que falhou quase sempre já tirou o print: não repete a mesma tela
+    if (((Get-Date) - $script:ultimoPrint).TotalSeconds -gt 30) { Print "erro" }
     Set-Content -Path $status -Value $msg -Encoding UTF8
     exit 1
 }

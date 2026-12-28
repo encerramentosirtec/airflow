@@ -454,7 +454,9 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
                       f'esperar 1; tecla Return; esperar 5; print script_rodando')
         log('Aguardando o script remoto...')
         status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
-        sessao.print('final', enviar=status != 'OK')
+        # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
+        tem_print = any(n.lower().endswith('.png') for n in os.listdir(pasta))
+        sessao.print('final', enviar=status != 'OK' and not (status and tem_print))
         sessao.passos(PASSOS_FECHAR)
     except Exception as e:
         log(f'ERRO: {e}')

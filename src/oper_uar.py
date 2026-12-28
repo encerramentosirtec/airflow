@@ -81,12 +81,14 @@ def extrair_uar_oper(**_):
     if status != 'OK':
         resumo = f'Extração UAR (Oper): {status or "sem resposta do script (tempo esgotado)"}'
         ultimas = _ultimas_linhas(os.path.join(pasta, 'oper.log'), 8) or saida[-8:]
-        if ultimas:
+        causa_conhecida = any(t in (status or '') for t in ('BLOQUEADO', 'SENHA EXPIRADA'))
+        if ultimas and not causa_conhecida:
             resumo += '\n\nÚltimos passos do script:\n' + '\n'.join(ultimas)
         tg.msg(resumo)
-        for nome in sorted(os.listdir(pasta)):
-            if nome.startswith('oper_') and nome.endswith('.png'):
-                tg.foto(os.path.join(pasta, nome), nome)
+        # só o último print; os demais ficam em acesso_remoto/capturas/oper
+        prints = sorted(n for n in os.listdir(pasta) if n.startswith('oper_') and n.endswith('.png'))
+        if prints:
+            tg.foto(os.path.join(pasta, prints[-1]), prints[-1])
         raise RuntimeError(resumo)
 
     # confere os arquivos antes de seguir
