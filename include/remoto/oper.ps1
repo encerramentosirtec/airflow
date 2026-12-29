@@ -312,22 +312,8 @@ public static class OperV1 {
         return PorId(dlg, 0x47C) != IntPtr.Zero || Filhos(dlg, "DirectUIHWND").Count > 0;
     }
 
-    // ---- Janela padrão "Salvar como" do Windows ----
-    // Preenche o campo "Nome" com o caminho completo e clica em Salvar (botão IDOK)
-    public static bool PreencherSalvar(IntPtr dlg, string caminho) {
-        IntPtr campo = IntPtr.Zero;
-        IntPtr c = PorId(dlg, 0x47C);                      // caixa "Nome" (ComboBoxEx32 > ComboBox > Edit), em qualquer nível
-        if (c != IntPtr.Zero) {
-            if (Classe(c) == "Edit") campo = c;
-            else { var e = Filhos(c, "Edit"); if (e.Count > 0) campo = e[0]; }
-        }
-        // janela "Salvar" nova: o nome é um Edit de id 1001 dentro de um ComboBox (a barra de endereço tem o mesmo id, mas não é Edit)
-        if (campo == IntPtr.Zero)
-            foreach (var e in Filhos(dlg, "Edit")) if (Classe(e) == "Edit" && GetDlgCtrlID(e) == 1001 && Classe(GetParent(e)) == "ComboBox") { campo = e; break; }
-        if (campo == IntPtr.Zero) campo = GetDlgItem(dlg, 0x480);   // diálogo no estilo antigo
-        if (campo == IntPtr.Zero) return false;
-        Texto(campo, caminho);
-        if (LerTexto(campo) != caminho) return false;
+    // ---- Janela padrão "Salvar como" do Windows: clica em Salvar (botão IDOK) ----
+    public static bool ClicarSalvar(IntPtr dlg) {
         IntPtr ok = GetDlgItem(dlg, 1);
         if (ok == IntPtr.Zero) return false;
         Clicar(ok);
@@ -483,6 +469,7 @@ $PAPEL_ITEM_MENU = 12
 $PAPEL_BOTAO = 43
 $script:etapa = "início"
 $script:nPrint = 0
+$script:arquivoGerado = $null
 $script:ultimoPrint = [datetime]::MinValue
 $script:adiar = $false
 $script:pendentes = @()
@@ -866,6 +853,8 @@ function TratarPopups($proc) {
         $ok = [OperV1]::FilhoComTexto($m, "Button", "OK")
         if ($ok -eq [IntPtr]::Zero) { $b = @([OperV1]::Filhos($m, "Button")); if ($b.Count) { $ok = $b[0] } }
         Log ("mensagem '{0}': {1} -> OK" -f [OperV1]::Titulo($m), $txt)
+        # "Arquivo D:\...\REL_xxx.txt gerado !": guarda onde o Oper salvou
+        if ($txt -match 'Arquivo\s+(\S.*?\.txt)\s+gerado') { $script:arquivoGerado = $Matches[1] }
         if ($ok -ne [IntPtr]::Zero) { [OperV1]::Clicar($ok) } else { [OperV1]::Fechar($m) }
         $n++
     }
@@ -903,6 +892,22 @@ function EsperarArquivo([string]$arq, [scriptblock]$aCadaVez, [int]$segundos, [i
     }
     Print "sem_arquivo"
     throw "tempo esgotado esperando o arquivo $(Split-Path $arq -Leaf) (último tamanho visto: $ant)"
+}
+
+function TrazerArquivoGerado([string]$destino) {
+    # Copia para a pasta compartilhada o arquivo que o Oper gerou e apaga só esse arquivo da pasta dele
+    $origem = $script:arquivoGerado
+    if (-not $origem -or $origem -eq $destino) { return }
+    $script:arquivoGerado = $null
+    $tam = TamanhoArquivo $origem
+    if ($tam -le 0) { throw "o Oper disse que gerou $origem, mas o arquivo não existe ou está vazio" }
+    Passo "copiando $origem ($tam bytes)"
+    Copy-Item -LiteralPath $origem -Destination $destino -Force
+    $copiado = TamanhoArquivo $destino
+    if ($copiado -ne $tam) { throw "a cópia de $origem ficou incompleta ($copiado de $tam bytes)" }
+    if ((Split-Path $origem -Leaf) -like "REL_*.txt") {
+        try { Remove-Item -LiteralPath $origem -Force } catch { Log "   não consegui apagar ${origem}: $_" }
+    }
 }
 
 function ExtrairPesquisa($rel, [string]$pesquisa) {
@@ -1014,9 +1019,12 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
     Passo ("janela aberta: '" + [OperV1]::Titulo($dlg) + "'")
     Start-Sleep -Seconds 1
 
-    # Preenche o caminho completo no campo "Nome" e clica em Salvar
-    $ok = [OperV1]::PreencherSalvar($dlg, $destino)
-    if ($ok) { Passo "salvar: nome preenchido e Salvar clicado"; Tentar { TratarPopups $proc | Out-Null; -not [OperV1]::IsWindowVisible($dlg) } 20 | Out-Null }
+    # Salva com o nome e a pasta que o Oper sugere (ele ignora um caminho preenchido por mensagem);
+    # a mensagem "Arquivo ... gerado" diz onde ficou, e o script copia de lá
+    Passo "salvar com o nome sugerido pelo Oper"
+    $script:arquivoGerado = $null
+    $ok = [OperV1]::ClicarSalvar($dlg)
+    if ($ok) { Tentar { TratarPopups $proc | Out-Null; -not [OperV1]::IsWindowVisible($dlg) } 20 | Out-Null }
     if (-not $ok -or [OperV1]::IsWindowVisible($dlg)) {
         # plano B: pelo teclado (cola o caminho no campo do nome e confirma)
         Passo "salvar: usando o teclado"
@@ -1033,7 +1041,7 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
     }
 
     # fecha as mensagens que aparecerem no caminho (substituir arquivo?, "Arquivo ... gerado !")
-    $t2 = EsperarArquivo $destino { TratarPopups $proc } 300
+    $t2 = EsperarArquivo $destino { TratarPopups $proc; TrazerArquivoGerado $destino } 300
     Passo ("exportado: $destino ({0:N0} bytes)" -f $t2)
 
     # Mensagem "Arquivo ... gerado !": confirma, se ainda não foi
