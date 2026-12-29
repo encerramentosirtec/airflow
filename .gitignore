@@ -46,3 +46,7 @@ sessions/
 # acesso remoto (perfil do navegador, prints, pasta compartilhada com a sessão RDP)
 acesso_remoto/
 *.log
+*.status
+include/remoto/pagamento_oeste.txt
+include/remoto/pagamento_sudoeste.txt
+include/remoto/relatorio_pagamento.txt

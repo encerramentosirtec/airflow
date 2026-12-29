@@ -2,12 +2,11 @@
 Acesso remoto às máquinas da Coelba: portal da Neoenergia (Citrix Gateway + login Microsoft
 com aprovação no app) e sessão RDP numa tela virtual (Xvfb + xfreerdp3).
 
-Fluxo usado pelas DAGs:
-    cfg = config_remoto()
-    tg = Telegram(cfg['TELEGRAM_TOKEN'], cfg['TELEGRAM_CHAT_ID'])
-    with trava_portal():
-        rdps = baixar_rdps(cfg, tg, ['GSE Coelba - Forn'], capturas)   # o número da aprovação vai para o Telegram
-    status = executar_script_remoto(cfg, tg, rdps['GSE Coelba - Forn'], pasta, comando, 'oper.status', ...)
+A sessão continua aberta entre as tasks (os dados dela ficam em acesso_remoto/sessao.json):
+    login_remoto      pede a aprovação no app e abre a sessão
+    extrações         rodar_na_sessao(...): usam a sessão aberta; se ela caiu ou travou, fazem outro login
+    fechar_remoto     faz o logoff e fecha tudo
+As tasks precisam rodar na mesma máquina.
 
 A pasta compartilhada aparece na sessão remota como \\\\tsclient\\remoto. Só ela é compartilhada,
 nunca a pasta do Airflow inteira.
@@ -15,7 +14,7 @@ nunca a pasta do Airflow inteira.
 Variables do Airflow:
     remoto_usuario            usuário da rede, sem domínio (ex.: E926624)
     remoto_password           senha da rede: portal e Windows remoto (o nome tem "password" para o Airflow mascarar)
-    oper_password             senha do GSE.Oper, só para a DAG extrai_uar_oper (diferente da senha da rede)
+    oper_password             senha do GSE.Oper e do GSE (diferente da senha da rede)
     remoto_telegram_chat_id   id do seu chat no Telegram (pegue com o @userinfobot)
   opcionais:
     remoto_dominio            padrão AMER
@@ -29,9 +28,12 @@ e o Chromium do Playwright (playwright install chromium).
 """
 import contextlib
 import fcntl
+import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import time
 from datetime import datetime
@@ -44,6 +46,8 @@ PORTAL_URL = 'https://acessodigitalforn.neoenergia.com/logon/LogonPoint/tmindex.
 RESOLUCAO = '1600x900'
 SENHA_EXPIRADA = ('SENHA EXPIRADA: {onde} pediu a troca da senha da rede. Troque a senha e atualize a '
                   'Variable remoto_password no Airflow antes de rodar de novo.')
+FAVORITO_GSE = 'GSE Coelba - Forn'
+ARQUIVO_SESSAO = os.path.join(BASE, 'sessao.json')
 ARQUIVO_SAIDA = 'saida.txt'       # saída do comando remoto, criada assim que ele abre
 TEMPO_MAX_INICIO = 4 * 60          # o script remoto precisa criar o log dentro deste tempo
 
@@ -115,6 +119,36 @@ def trava_portal(espera_max=1800):
             yield
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+
+
+# ---------------------------------------------------------------- senha recusada: não insistir
+def problema_de_login(texto):
+    """A falha foi no usuário ou na senha? Repetir nesse caso pode bloquear o usuário."""
+    return bool(re.search(r"BLOQUEADO|SENHA EXPIRADA|Login recusado|etapa '(login|lendo usuário)", texto or ''))
+
+
+def falhar(texto, ti=None):
+    """Encerra a task com erro. Senha recusada não tem nova tentativa e as próximas extrações não rodam."""
+    if problema_de_login(texto):
+        from airflow.exceptions import AirflowFailException
+        if ti:
+            ti.xcom_push(key='login_recusado', value=texto.splitlines()[0])
+        raise AirflowFailException(texto)
+    raise RuntimeError(texto)
+
+
+def conferir_login_anterior(ti, tarefas):
+    """Sem o login no remoto, ou se uma extração anterior parou no login, não tenta de novo com a mesma senha."""
+    if not ti:
+        return
+    if not ti.xcom_pull(task_ids='login_remoto'):
+        from airflow.exceptions import AirflowFailException
+        raise AirflowFailException('não rodou porque o login no remoto falhou (veja a task login_remoto)')
+    for tarefa in tarefas:
+        motivo = ti.xcom_pull(task_ids=tarefa, key='login_recusado')
+        if motivo:
+            from airflow.exceptions import AirflowFailException
+            raise AirflowFailException(f'não rodou porque a task {tarefa} parou no login: {motivo}')
 
 
 # ---------------------------------------------------------------- Telegram
@@ -227,7 +261,7 @@ def baixar_rdps(cfg, tg, favoritos, capturas):
 
                 if visivel('#idRichContext_DisplaySign') and not estado['numero_enviado']:
                     numero = page.inner_text('#idRichContext_DisplaySign').strip()
-                    aviso = f'Login no portal Neoenergia: aprove no app digitando {numero}'
+                    aviso = f'Login no portal Neoenergia{cfg.get("MOTIVO", "")}: aprove no app digitando {numero}'
                     log(aviso)
                     tg.msg(aviso)
                     estado['numero_enviado'] = True
@@ -314,27 +348,52 @@ def _display_livre():
     raise RuntimeError('nenhuma tela virtual livre (:99 a :129)')
 
 
+def _processo_vivo(pid, nome):
+    """O processo existe, não terminou e é mesmo o programa esperado (o número pode ter sido reaproveitado)?"""
+    try:
+        with open(f'/proc/{pid}/stat') as f:
+            if f.read().rsplit(')', 1)[1].split()[0] in 'ZX':
+                return False
+        with open(f'/proc/{pid}/cmdline', 'rb') as f:
+            return nome.encode() in f.read()
+    except OSError:
+        return False
+
+
 class SessaoRdp:
-    def __init__(self, cfg, tg, pasta_compartilhada, capturas):
+    """Os programas rodam soltos da task (start_new_session), para a sessão seguir aberta na próxima."""
+
+    def __init__(self, cfg, tg, pasta_compartilhada, capturas, dados=None):
         self.cfg = cfg
         self.tg = tg
         self.pasta = pasta_compartilhada
         self.capturas = capturas
-        self.display = _display_livre()
+        dados = dados or {}
+        self.display = dados.get('display') or _display_livre()
         self.env = dict(os.environ, DISPLAY=self.display)
-        self.xvfb = None
-        self.rdp = None
-        self.janela = None
+        self.pid_xvfb = dados.get('xvfb')
+        self.pid_rdp = dados.get('rdp')
+        self.janela = dados.get('janela')
+        self.aberta_em = dados.get('aberta_em')
         self.n_print = 0
-        self.log_rdp = None
+
+    def salvar(self, ocupada):
+        """ocupada: tem script rodando. Se a task morrer no meio, a próxima vê isso e não reaproveita a sessão."""
+        dados = {'maquina': socket.gethostname(), 'display': self.display, 'xvfb': self.pid_xvfb, 'rdp': self.pid_rdp,
+                 'janela': self.janela, 'pasta': self.pasta, 'aberta_em': self.aberta_em, 'ocupada': ocupada}
+        with open(ARQUIVO_SESSAO + '.tmp', 'w') as f:
+            json.dump(dados, f)
+        os.replace(ARQUIVO_SESSAO + '.tmp', ARQUIVO_SESSAO)
 
     def x(self, *args):
         return subprocess.run(list(args), env=self.env, capture_output=True, text=True, timeout=60)
 
     def abrir(self, rdp_path):
         log(f'Iniciando a tela virtual {self.display}...')
-        self.xvfb = subprocess.Popen(['Xvfb', self.display, '-screen', '0', f'{RESOLUCAO}x24', '-nolisten', 'tcp'],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        xvfb = subprocess.Popen(['Xvfb', self.display, '-screen', '0', f'{RESOLUCAO}x24', '-nolisten', 'tcp'],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        self.pid_xvfb = xvfb.pid
         time.sleep(2)
 
         log('Conectando o RDP...')
@@ -343,16 +402,25 @@ class SessaoRdp:
                '/cert:ignore', '+clipboard', f'/size:{RESOLUCAO}',
                f'/drive:remoto,{self.pasta}',                     # \\tsclient\remoto na sessão
                '/kbd:layout:0x00000409']                          # teclado US, para o xdotool digitar certo
-        self.log_rdp = open(os.path.join(self.capturas, 'xfreerdp.log'), 'w')
-        self.rdp = subprocess.Popen(cmd, env=self.env, stdin=subprocess.PIPE, stdout=self.log_rdp,
-                                    stderr=subprocess.STDOUT, text=True)
-        self.rdp.stdin.write(self.cfg['SENHA'] + '\n')            # senha via stdin (não aparece no ps)
-        self.rdp.stdin.flush()
+        caminho_log = os.path.join(self.capturas, 'xfreerdp.log')
+        # senha pela entrada padrão (não aparece no ps). O próprio xfreerdp segura a outra ponta do pipe:
+        # assim a entrada dele não fecha quando esta task termina
+        ler, escrever = os.pipe()
+        try:
+            with open(caminho_log, 'w') as saida:
+                rdp = subprocess.Popen(cmd, env=self.env, stdin=ler, stdout=saida, stderr=subprocess.STDOUT,
+                                       pass_fds=(escrever,), start_new_session=True)
+            self.pid_rdp = rdp.pid
+            os.write(escrever, (self.cfg['SENHA'] + '\n').encode())
+        finally:
+            os.close(ler)
+            os.close(escrever)
+        self.aberta_em = f'{datetime.now():%d/%m %H:%M}'
 
         for _ in range(30):
             time.sleep(1)
-            if self.rdp.poll() is not None:
-                with open(self.log_rdp.name, errors='replace') as f:
+            if rdp.poll() is not None:
+                with open(caminho_log, errors='replace') as f:
                     if re.search(r'PASSWORD_(CERTAINLY_)?EXPIRED|PASSWORD_MUST_CHANGE', f.read()):
                         raise RuntimeError(SENHA_EXPIRADA.format(onde='o Windows remoto'))
                 raise RuntimeError('o xfreerdp fechou ao conectar (veja xfreerdp.log nas capturas)')
@@ -407,18 +475,20 @@ class SessaoRdp:
         self.x('xdotool', 'type', '--clearmodifiers', '--delay', '40', texto)
 
     def viva(self):
-        return self.rdp is not None and self.rdp.poll() is None
+        return _processo_vivo(self.pid_rdp, 'xfreerdp3')
 
     def fechar(self):
-        for proc in (self.rdp, self.xvfb):
-            if proc and proc.poll() is None:
-                proc.terminate()
+        for pid, nome in ((self.pid_rdp, 'xfreerdp3'), (self.pid_xvfb, 'Xvfb')):
+            for sinal in (signal.SIGTERM, signal.SIGKILL):
+                if not pid or not _processo_vivo(pid, nome):
+                    break
                 try:
-                    proc.wait(10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-        if self.log_rdp:
-            self.log_rdp.close()
+                    os.kill(pid, sinal)
+                except ProcessLookupError:
+                    break
+                fim = time.time() + 10
+                while time.time() < fim and _processo_vivo(pid, nome):
+                    time.sleep(0.3)
 
 
 class AcompanharLog:
@@ -486,14 +556,14 @@ def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
         acompanhar.olhar(fim=True)
 
 
-def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=2, espera=40):
+def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
     """
     Roda o comando pelo Executar (Win+R) e confere se ele abriu: o log ou o saida.txt aparece na pasta.
     Às vezes a sessão ainda não aceita o Win+R; nesse caso tenta de novo.
     """
     sinais = [os.path.join(pasta, n) for n in (arquivo_log, ARQUIVO_SAIDA)]
     for n in range(1, tentativas + 1):
-        modo = 'colar' if n == 1 else 'digitar'         # se colar não funcionar, digita
+        modo = 'digitar' if n == 2 else 'colar'         # digitando, servidor lento já embaralhou o texto
         visivel = n == tentativas
         if visivel:
             # o mesmo comando, mas a janela fica aberta (/k) para o print mostrar o erro
@@ -578,21 +648,103 @@ def diagnosticar(sessao, pasta, espera=150):
         print('   diag | ' + linha[:400])
 
 
-def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, arquivo_log,
-                           limite, capturas):
-    """
-    Abre a sessão RDP, roda `comando` pelo Executar (Win+R), espera o arquivo de status na pasta
-    compartilhada, faz logoff e fecha. Devolve o status ('OK', 'ERRO: ...' ou None).
-    """
-    sessao = SessaoRdp(cfg, tg, pasta, capturas)
-    status = None
-    diagnosticado = False
+# ---------------------------------------------------------------- sessão única para várias tasks
+def _ler_sessao():
     try:
-        sessao.abrir(rdp_path)
+        with open(ARQUIVO_SESSAO) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def fechar_sessao(cfg, tg, capturas):
+    """Faz logoff e fecha a sessão aberta, se houver."""
+    dados = _ler_sessao()
+    if not dados:
+        log('Não há sessão remota aberta.')
+        return
+    if dados['maquina'] != socket.gethostname():
+        raise RuntimeError(f'a sessão remota foi aberta em outra máquina ({dados["maquina"]}); feche por lá')
+    sessao = SessaoRdp(cfg, tg, dados['pasta'], capturas, dados)
+    try:
+        if sessao.viva():
+            log('Fechando a sessão remota (logoff)...')
+            sessao.passos(PASSOS_FECHAR)
+    except Exception as e:
+        log(f'(logoff não confirmado: {e})')
+    finally:
+        sessao.fechar()
+        os.remove(ARQUIVO_SESSAO)
+    log('Sessão remota fechada.')
+
+
+def abrir_sessao(cfg, tg, capturas):
+    """Login no portal (uma aprovação no app) e sessão RDP pronta na área de trabalho."""
+    if _ler_sessao():
+        log('Tinha sobrado uma sessão anterior: fechando antes de abrir outra.')
+        fechar_sessao(cfg, tg, capturas)
+    rdp = baixar_rdps(cfg, tg, [FAVORITO_GSE], capturas)[FAVORITO_GSE]
+    sessao = SessaoRdp(cfg, tg, preparar_pasta('compartilhada', 'sessao'), capturas)
+    pronta = False
+    try:
+        sessao.abrir(rdp)
         sessao.passos(cfg['PASSOS_POS_CONEXAO'])
+        if not sessao.viva():
+            raise RuntimeError('a sessão RDP fechou logo depois de conectar')
+        sessao.salvar(ocupada=False)
+        pronta = True
+    except Exception as e:
+        tg.msg(f'Acesso remoto: {e}')
+        try:
+            sessao.print('erro', enviar=True)
+        except Exception:
+            pass
+        raise
+    finally:
+        if not pronta:                   # inclusive se o Airflow interromper a task
+            sessao.fechar()
+        if os.path.exists(rdp):
+            os.remove(rdp)
+    log('Sessão remota pronta.')
+    return sessao
+
+
+def _obter_sessao(cfg, tg, capturas):
+    dados = _ler_sessao()
+    if dados and dados['maquina'] != socket.gethostname():
+        raise RuntimeError(f'a sessão remota foi aberta em outra máquina ({dados["maquina"]}): '
+                           'as tasks desta DAG precisam rodar no mesmo servidor')
+    if dados and not dados['ocupada']:
+        sessao = SessaoRdp(cfg, tg, dados['pasta'], capturas, dados)
+        if sessao.viva():
+            log(f'Usando a sessão remota aberta em {sessao.aberta_em}.')
+            return sessao
+    log('A sessão remota não está mais disponível: fazendo outro login (pede uma nova aprovação).')
+    return abrir_sessao(cfg, tg, capturas)
+
+
+def rodar_na_sessao(cfg, tg, script, arquivo_login, texto_login, comando, arquivo_status, arquivo_log,
+                    limite, capturas):
+    """
+    Roda um script na sessão aberta e espera o arquivo de status. Devolve (status, pasta compartilhada);
+    status é 'OK', 'ERRO: ...' ou None (tempo esgotado). A sessão só segue aberta se o script respondeu.
+    """
+    sessao = _obter_sessao(cfg, tg, capturas)
+    pasta = sessao.pasta
+    status, respondeu, diagnosticado = None, False, False
+    login = os.path.join(pasta, arquivo_login)   # o script remoto apaga ao ler
+    try:
+        for nome in os.listdir(pasta):           # sobras da extração anterior
+            os.remove(os.path.join(pasta, nome))
+        shutil.copy(script, pasta)
+        with open(os.open(login, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w',
+                  encoding='cp1252', newline='\r\n') as f:
+            f.write(texto_login)
+        sessao.salvar(ocupada=True)
         if abrir_script(sessao, pasta, comando, arquivo_log):
             log('Acompanhando o script remoto:')
             status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
+            respondeu = os.path.exists(os.path.join(pasta, arquivo_status))
         else:
             status = 'ERRO: o comando não abriu na máquina remota (veja o diagnóstico no log da task)'
             diagnosticar(sessao, pasta)
@@ -600,7 +752,6 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
         # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
         tem_print = any(n.lower().endswith('.png') for n in os.listdir(pasta))
         sessao.print('final', enviar=status != 'OK' and not diagnosticado and not (status and tem_print))
-        sessao.passos(PASSOS_FECHAR)
     except Exception as e:
         log(f'ERRO: {e}')
         try:
@@ -609,5 +760,29 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
             pass
         status = status or f'ERRO: {e}'
     finally:
-        sessao.fechar()
-    return status
+        if os.path.exists(login):                # se o script não chegou a ler, apaga aqui
+            os.remove(login)
+    # script que respondeu, mesmo com erro, não está mais rodando. Nos outros casos a sessão fica marcada
+    # como ocupada, e a próxima tentativa abre outra (que pode cair em outro servidor)
+    if respondeu and sessao.viva():
+        sessao.salvar(ocupada=False)
+    return status, pasta
+
+
+# ---------------------------------------------------------------- tasks
+def login_remoto(ti=None, **_):
+    cfg = config_remoto()
+    tg = Telegram(cfg['TELEGRAM_TOKEN'], cfg['TELEGRAM_CHAT_ID'])
+    with trava_portal():
+        try:
+            sessao = abrir_sessao(cfg, tg, preparar_pasta('capturas', 'login'))
+        except RuntimeError as e:
+            falhar(str(e), ti)
+    return sessao.aberta_em
+
+
+def fechar_remoto(**_):
+    cfg = config_remoto()
+    tg = Telegram(cfg['TELEGRAM_TOKEN'], cfg['TELEGRAM_CHAT_ID'])
+    with trava_portal():
+        fechar_sessao(cfg, tg, preparar_pasta('capturas', 'fechar'))

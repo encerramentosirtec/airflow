@@ -8,6 +8,7 @@
 # Filtros:  Período de -DataInicio (padrão: um ano atrás) a -DataFim (padrão: hoje),
 #           depois cada regional de -Regionais.
 # Saída:   <Pasta>\uar_ativo.txt e <Pasta>\uar_atualizado.txt (uma por pesquisa)
+#           com -Modo pagamento: <Pasta>\pagamento_oeste.txt e pagamento_sudoeste.txt (uma por regional)
 #           <Pasta>\oper.status            "OK" ou "ERRO: ..."
 #           <Pasta>\oper.log               passo a passo (e prints oper_*.png em caso de erro)
 
@@ -18,7 +19,9 @@ param(
     [string[]]$Regionais = @("OESTE", "SUDOESTE"),
     [string]$Programa = "D:\GSE\Oper\Oper.exe",
     [datetime]$DataInicio = (Get-Date).Date.AddYears(-1),
-    [datetime]$DataFim = (Get-Date).Date
+    [datetime]$DataFim = (Get-Date).Date,
+    # uar: as pesquisas acima. pagamento: Relatórios > Turma > Pagamento Turma, do dia 1 do mês até hoje
+    [ValidateSet("uar", "pagamento")][string]$Modo = "uar"
 )
 
 $ErrorActionPreference = "Stop"
@@ -259,6 +262,36 @@ public static class OperV1 {
         var r = new List<IntPtr>();
         EnumWindows(delegate(IntPtr h, IntPtr l) { if (IsWindowVisible(h) && Processo(h) == pid) r.Add(h); return true; }, IntPtr.Zero);
         return r;
+    }
+
+    // ---- Duplo clique numa linha de lista, pelo texto da primeira coluna
+    static bool CentroDoItem(IntPtr lista, string texto, out int x, out int y) {
+        x = y = 0;
+        IAccessible dono; object id;
+        if (!Achar(Objeto(lista), 0, 34, texto, 0, out dono, out id)) return false;      // 34 = list item, nome exato
+        int l, t, w, h; dono.accLocation(out l, out t, out w, out h, id);
+        if (w <= 0 || h <= 0) return false;
+        x = l + Math.Min(w / 2, 60); y = t + h / 2; return true;
+    }
+    // Primeira linha de uma lista grande, sem ler o resto ("" se não der para ler)
+    public static string PrimeiraLinha(IntPtr lista) {
+        try {
+            Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+            object o; AccessibleObjectFromWindow(lista, 0xFFFFFFFC, ref iid, out o);   // OBJID_CLIENT
+            IAccessible a = (IAccessible)o;
+            object p = a.get_accRole(1);
+            if (!(p is int) || (int)p != 34) return "";
+            return a.get_accName(1) + " | " + a.get_accDescription(1);
+        } catch { return ""; }
+    }
+    public static bool DuploCliqueNoItem(IntPtr lista, string texto) {
+        int x, y; if (!CentroDoItem(lista, texto, out x, out y)) return false;
+        SetCursorPos(x, y); Thread.Sleep(150);
+        for (int k = 0; k < 2; k++) {
+            mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(40);
+            mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero); Thread.Sleep(80);
+        }
+        return true;
     }
 
     // ---- Campo de senha e foco ----
@@ -711,6 +744,7 @@ function AbrirOperLogado {
     $principal = [OperV1]::Janela("GSE.Oper - Rede Neo")
     if ($principal -ne [IntPtr]::Zero -and [OperV1]::Titulo($principal) -like "*Servidor:*") {
         Passo "Oper já aberto e logado"
+        Remove-Item (Join-Path $Pasta "login_oper.txt") -Force -ErrorAction SilentlyContinue   # não vai ser usado
         return $principal
     }
     # lê antes de abrir o Oper, para não demorar com a tela de login aberta
@@ -762,6 +796,23 @@ function AbrirOperLogado {
     }
     Passo "login concluído"
     return $h
+}
+
+function FecharTelas($principal) {
+    # Na mesma sessão, a extração anterior pode ter deixado telas abertas (a do pagamento trava a principal)
+    $proc = [OperV1]::Processo($principal)
+    $telas = "Relatórios da Operação", "Relatório para pagamento de EPS"
+    $fim = (Get-Date).AddSeconds(40)
+    while ((Get-Date) -lt $fim) {
+        foreach ($d in @([OperV1]::JanelasDoProcesso($proc, "#32770"))) { if ([OperV1]::JanelaDeArquivo($d)) { [OperV1]::Fechar($d) } }
+        TratarPopups $proc | Out-Null
+        $abertas = @($telas | ForEach-Object { [OperV1]::Janela($_) } | Where-Object { $_ -ne [IntPtr]::Zero })
+        if ($abertas.Count -eq 0) { return }
+        foreach ($h in $abertas) { Log ("   fechando a tela '" + [OperV1]::Titulo($h) + "' que ficou aberta"); [OperV1]::Fechar($h) }
+        Start-Sleep -Seconds 2
+    }
+    Print "telas_abertas"
+    throw "uma tela da extração anterior não fechou"
 }
 
 function AbrirRelatorios($principal) {
@@ -855,7 +906,7 @@ function TratarPopups($proc) {
         if ($ok -eq [IntPtr]::Zero) { $b = @([OperV1]::Filhos($m, "Button")); if ($b.Count) { $ok = $b[0] } }
         Log ("mensagem '{0}': {1} -> OK" -f [OperV1]::Titulo($m), $txt)
         # "Arquivo D:\...\REL_xxx.txt gerado !": guarda onde o Oper salvou
-        if ($txt -match 'Arquivo\s+(\S.*?\.txt)\s+gerado') { $script:arquivoGerado = $Matches[1] }
+        if ($txt -match 'Arquivo\s+(\S.*?\.(?:txt|csv|xlsx?))\s+gerado') { $script:arquivoGerado = $Matches[1] }
         if ($ok -ne [IntPtr]::Zero) { [OperV1]::Clicar($ok) } else { [OperV1]::Fechar($m) }
         $n++
     }
@@ -906,7 +957,7 @@ function TrazerArquivoGerado([string]$destino) {
     Copy-Item -LiteralPath $origem -Destination $destino -Force
     $copiado = TamanhoArquivo $destino
     if ($copiado -ne $tam) { throw "a cópia de $origem ficou incompleta ($copiado de $tam bytes)" }
-    if ((Split-Path $origem -Leaf) -like "REL_*.txt") {
+    if ((Split-Path $origem -Leaf) -match '^(REL|MATPRONTATEND)_.*\.txt$') {
         try { Remove-Item -LiteralPath $origem -Force } catch { Log "   não consegui apagar ${origem}: $_" }
     }
 }
@@ -1010,35 +1061,45 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
     }
     Passo "resultado: $titulo"
 
-    Passo "Exportar Relatório"
-    [OperV1]::Clicar([OperV1]::FilhoComTexto($rel, "BUTTON", "Exportar Relatório"))
+    ExportarPara $rel $destino "Exportar Relatório" { [OperV1]::Clicar([OperV1]::FilhoComTexto($rel, "BUTTON", "Exportar Relatório")) }
+}
+
+function ExportarPara($rel, [string]$destino, [string]$descricao, [scriptblock]$clicar) {
+    # Clica em exportar, salva onde o Oper sugerir e traz o arquivo para $destino
+    $proc = [OperV1]::Processo($rel)
+    $script:arquivoGerado = $null
+    Passo $descricao
+    & $clicar
     $dlg = Esperar {
         TratarPopups $proc | Out-Null
+        if ($script:arquivoGerado) { return "direto" }          # gerou sem perguntar onde salvar
         $agora = @([OperV1]::JanelasDoProcesso($proc, "#32770")) | Where-Object { [OperV1]::JanelaDeArquivo($_) }
         if ($agora) { @($agora)[0] }
     } 60 "a janela de salvar"
-    Passo ("janela aberta: '" + [OperV1]::Titulo($dlg) + "'")
-    Start-Sleep -Seconds 1
+    if ($dlg -isnot [string]) {
+        Passo ("janela aberta: '" + [OperV1]::Titulo($dlg) + "'")
+        Start-Sleep -Seconds 1
 
-    # Salva com o nome e a pasta que o Oper sugere (ele ignora um caminho preenchido por mensagem);
-    # a mensagem "Arquivo ... gerado" diz onde ficou, e o script copia de lá
-    Passo "salvar com o nome sugerido pelo Oper"
-    $script:arquivoGerado = $null
-    $ok = [OperV1]::ClicarSalvar($dlg)
-    if ($ok) { Tentar { TratarPopups $proc | Out-Null; -not [OperV1]::IsWindowVisible($dlg) } 20 | Out-Null }
-    if (-not $ok -or [OperV1]::IsWindowVisible($dlg)) {
-        # plano B: pelo teclado (cola o caminho no campo do nome e confirma)
-        Passo "salvar: usando o teclado"
-        Print "salvar"
-        [System.Windows.Forms.Clipboard]::SetText($destino)
-        if (-not [OperV1]::TrazerParaFrente($dlg)) { Log "   a janela de salvar não veio para a frente" }
-        Start-Sleep -Milliseconds 500
-        [System.Windows.Forms.SendKeys]::SendWait("%n")       # Alt+N = campo "Nome"
-        Start-Sleep -Milliseconds 300
-        [System.Windows.Forms.SendKeys]::SendWait("^a")
-        [System.Windows.Forms.SendKeys]::SendWait("^v")
-        Start-Sleep -Milliseconds 500
-        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        # Salva com o nome e a pasta que o Oper sugere (ele ignora um caminho preenchido por mensagem);
+        # a mensagem "Arquivo ... gerado" diz onde ficou, e o script copia de lá
+        Passo "salvar com o nome sugerido pelo Oper"
+        $script:arquivoGerado = $null
+        $ok = [OperV1]::ClicarSalvar($dlg)
+        if ($ok) { Tentar { TratarPopups $proc | Out-Null; -not [OperV1]::IsWindowVisible($dlg) } 20 | Out-Null }
+        if (-not $ok -or [OperV1]::IsWindowVisible($dlg)) {
+            # plano B: pelo teclado (cola o caminho no campo do nome e confirma)
+            Passo "salvar: usando o teclado"
+            Print "salvar"
+            [System.Windows.Forms.Clipboard]::SetText($destino)
+            if (-not [OperV1]::TrazerParaFrente($dlg)) { Log "   a janela de salvar não veio para a frente" }
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait("%n")       # Alt+N = campo "Nome"
+            Start-Sleep -Milliseconds 300
+            [System.Windows.Forms.SendKeys]::SendWait("^a")
+            [System.Windows.Forms.SendKeys]::SendWait("^v")
+            Start-Sleep -Milliseconds 500
+            [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        }
     }
 
     # fecha as mensagens que aparecerem no caminho (substituir arquivo?, "Arquivo ... gerado !")
@@ -1049,6 +1110,95 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
     Tentar { (TratarPopups $proc) -gt 0 } 5 | Out-Null
 }
 
+# ------------------------------------------------------------------ pagamento de EPS (Turma > Pagamento Turma)
+function AbrirPagamento($principal) {
+    $t = "Relatório para pagamento de EPS"
+    $h = [OperV1]::Janela($t)
+    if ($h -ne [IntPtr]::Zero) { [OperV1]::Fechar($h); Start-Sleep -Seconds 2 }   # começa sempre com a tela limpa
+    Passo "menu Módulos > Relatórios > Turma > Pagamento Turma"
+    [OperV1]::AcaoMsaa($principal, $PAPEL_ITEM_MENU, "Pagamento Turma")
+    $h = Esperar { $x = [OperV1]::Janela($t); if ($x -ne [IntPtr]::Zero) { $x } } 60 "a janela '$t'"
+    Start-Sleep -Seconds 2
+    return $h
+}
+
+function ConsultarPagamento($rel) {
+    $hoje = (Get-Date).Date
+    $inicio = $hoje.AddDays(1 - $hoje.Day)
+    if (-not [OperV1]::TrazerParaFrente($rel)) { Log "   a janela do relatório não veio para a frente" }
+    $datas = @([OperV1]::Filhos($rel, "SysDateTimePick32"))
+    if ($datas.Count -ne 2) { Print "datas"; throw "esperava 2 datas no relatório de pagamento, achei $($datas.Count)" }
+    DigitarData $datas[0] $inicio "início"
+    DigitarData $datas[1] $hoje "fim"
+    $grupo = @([OperV1]::Filhos($rel, "COMBOBOX"))[0]
+    if ([OperV1]::LerTexto($grupo) -ne "Regional") { Escolher $grupo "Regional" "agrupamento" }
+    $opcao = [OperV1]::FilhoComTexto($rel, "BUTTON", "Com e sem material")
+    if ($opcao -ne [IntPtr]::Zero -and -not [OperV1]::Marcado($opcao)) { [OperV1]::CliqueReal($opcao, 0); Start-Sleep -Seconds 1 }
+
+    Passo "Consultar"
+    $proc = [OperV1]::Processo($rel)
+    [OperV1]::AcaoMsaa($rel, $PAPEL_BOTAO, "Consultar")
+    $resumo = @([OperV1]::Filhos($rel, "SysListView32"))[0]
+    EsperarLista $resumo $proc 0 600 "o resumo por regional" | Out-Null
+    Print "pagamento_resumo"
+}
+
+function EsperarLista($lista, $proc, [int]$antes, [int]$segundos, [string]$oque, [string]$regional = "") {
+    # Espera a lista ter linhas e parar de mudar. Se já tinha linhas ($antes), dá um tempo para a troca acontecer
+    $inicio = Get-Date; $ant = -1; $iguais = 0; $aviso = 60
+    while (((Get-Date) - $inicio).TotalSeconds -lt $segundos) {
+        TratarPopups $proc | Out-Null
+        $n = [OperV1]::ItensLista($lista)
+        $passou = ((Get-Date) - $inicio).TotalSeconds
+        if ($n -gt 0 -and $n -eq $ant) { $iguais++ } else { $iguais = 0 }
+        if ($iguais -ge 3) {
+            # a lista já é da regional pedida? Se a tela mostrar a regional, é ela que decide
+            $lida = if ($regional -and [OperV1]::PrimeiraLinha($lista) -match 'Regional:\s*([^,;|]+)') { $Matches[1].Trim() } else { "" }
+            if ($lida) { if ($lida -eq $regional) { return $n } }
+            elseif ($n -ne $antes -or $passou -gt 25) { return $n }
+        }
+        if ($passou -gt $aviso) { Log "   ainda esperando $oque ($aviso s)"; $aviso += 60 }
+        $ant = $n
+        Start-Sleep -Seconds 1
+    }
+    Print "lista_vazia"
+    throw "tempo esgotado esperando $oque"
+}
+
+function ConferirRegional([string]$arq, [string]$regional) {
+    # O arquivo é mesmo da regional pedida? Compara a coluna inteira: OESTE também faz parte de SUDOESTE
+    $certas = 0; $outras = 0; $n = 0
+    $sep = '[#;|\t]'
+    $re = [regex]"(?:^|$sep)\s*(CENTRO|METROPOLITANA|NORTE|OESTE|SUDOESTE|SUL)\s*(?=$sep|$)"
+    foreach ($l in [System.IO.File]::ReadLines($arq, [System.Text.Encoding]::GetEncoding(1252))) {
+        if ($n -eq 0 -and $l.StartsWith("PK")) { throw "o relatório de pagamento veio em Excel, não em texto" }
+        if ($n -lt 5) { Log ("   linha {0}: {1}" -f ($n + 1), $l.Substring(0, [Math]::Min(250, $l.Length))) }
+        $n++
+        $m = $re.Match($l)
+        if ($m.Success -and $n -gt 3) { if ($m.Groups[1].Value -eq $regional) { $certas++ } else { $outras++ } }
+    }
+    Passo "arquivo com $n linha(s): $certas de $regional, $outras de outras regionais"
+    if ($outras -gt $certas) { Print "regional_errada"; throw "o arquivo exportado não é da regional $regional" }
+    if ($certas -eq 0) { Log "   ATENÇÃO: não achei a coluna da regional para conferir o arquivo" }
+}
+
+function ExtrairPagamento($rel, [string]$regional) {
+    $destino = Join-Path $Pasta ("pagamento_" + $regional.ToLower() + ".txt")
+    if (Test-Path $destino) { Remove-Item $destino -Force }
+    $proc = [OperV1]::Processo($rel)
+    $listas = @([OperV1]::Filhos($rel, "SysListView32"))
+    if ($listas.Count -lt 2) { Print "listas"; throw "não achei as listas de resumo e atendimentos" }
+    $antes = [OperV1]::ItensLista($listas[1])
+    if (-not [OperV1]::TrazerParaFrente($rel)) { Log "   a janela do relatório não veio para a frente" }
+    Passo "duplo clique em $regional"
+    if (-not [OperV1]::DuploCliqueNoItem($listas[0], $regional)) { Print "regional"; throw "não achei a linha $regional no resumo" }
+    $n = EsperarLista $listas[1] $proc $antes 600 "os atendimentos de $regional" $regional
+    Passo "atendimentos de ${regional}: $n"
+    Print ("pagamento_" + $regional.ToLower())
+    ExportarPara $rel $destino "Exportar Atendimentos" { [OperV1]::AcaoMsaa($rel, $PAPEL_BOTAO, "Exportar Atendimentos") }
+    ConferirRegional $destino $regional
+}
+
 # ------------------------------------------------------------------ principal
 if (Test-Path $log) { Remove-Item $log -Force }
 if (Test-Path $status) { Remove-Item $status -Force }
@@ -1057,10 +1207,20 @@ Get-ChildItem $Pasta -Filter "oper_*.png" -ErrorAction SilentlyContinue | Remove
 try {
     Passo "máquina: $env:COMPUTERNAME"
     $principal = AbrirOperLogado
-    $rel = AbrirRelatorios $principal
-    foreach ($p in $Pesquisas) {
-        Passo "=== pesquisa: $p ==="
-        ExtrairPesquisa $rel $p
+    FecharTelas $principal
+    if ($Modo -eq "pagamento") {
+        $rel = AbrirPagamento $principal
+        ConsultarPagamento $rel
+        foreach ($r in $Regionais) {
+            Passo "=== pagamento: $r ==="
+            ExtrairPagamento $rel $r
+        }
+    } else {
+        $rel = AbrirRelatorios $principal
+        foreach ($p in $Pesquisas) {
+            Passo "=== pesquisa: $p ==="
+            ExtrairPesquisa $rel $p
+        }
     }
     Set-Content -Path $status -Value "OK" -Encoding UTF8
     Passo "concluído"

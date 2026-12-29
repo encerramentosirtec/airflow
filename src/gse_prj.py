@@ -9,7 +9,7 @@ import os
 import shutil
 
 from src import acesso_remoto as ar
-from src.oper_uar import FAVORITO_GSE, _ultimas_linhas
+from src.oper_uar import _ultimas_linhas
 
 PATH = os.getenv('AIRFLOW_HOME') or os.path.expanduser('~/airflow')
 SCRIPT_GSE = os.path.join(PATH, 'include', 'remoto', 'gse.ps1')
@@ -41,8 +41,10 @@ def _conferir_csv(caminho):
     return linhas
 
 
-def extrair_prj_gse(**_):
+def extrair_prj_gse(ti=None, **_):
+    ar.conferir_login_anterior(ti, ('extrair_uar_oper', 'extrair_pagamento_oper'))
     cfg = ar.config_remoto()
+    cfg['MOTIVO'] = ' (nova sessão para projetos do GSE)'      # só aparece se a sessão tiver caído
     senha = ar._var('oper_password')         # o GSE usa a mesma senha do Oper
     if not senha:
         raise RuntimeError('Crie a Variable oper_password no Airflow com a senha do Oper/GSE')
@@ -50,24 +52,13 @@ def extrair_prj_gse(**_):
     if not os.path.exists(SCRIPT_GSE):
         raise FileNotFoundError(f'script do GSE não encontrado: {SCRIPT_GSE}')
 
-    # a trava vale para a sessão inteira: a extração do Oper usa o mesmo usuário e a mesma máquina
+    capturas = ar.preparar_pasta('capturas', 'gse')
     with ar.trava_portal():
-        capturas = ar.preparar_pasta('capturas', 'gse')
-        pasta = ar.preparar_pasta('compartilhada', 'gse')
-        shutil.copy(SCRIPT_GSE, pasta)
-        rdp = ar.baixar_rdps(cfg, tg, [FAVORITO_GSE], capturas)[FAVORITO_GSE]
-
-        login = os.path.join(pasta, 'login_gse.txt')         # o gse.ps1 apaga ao ler
         try:
-            with open(os.open(login, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w',
-                      encoding='cp1252', newline='\r\n') as f:
-                f.write(f'{cfg["USUARIO"]}\n{senha}\n')
-            status = ar.executar_script_remoto(cfg, tg, rdp, pasta, COMANDO_GSE, 'gse.status', 'gse.log',
-                                               TEMPO_MAX_SCRIPT, capturas)
-        finally:
-            for arq in (login, rdp):
-                if os.path.exists(arq):
-                    os.remove(arq)
+            status, pasta = ar.rodar_na_sessao(cfg, tg, SCRIPT_GSE, 'login_gse.txt', f'{cfg["USUARIO"]}\n{senha}\n',
+                                               COMANDO_GSE, 'gse.status', 'gse.log', TEMPO_MAX_SCRIPT, capturas)
+        except RuntimeError as e:                # não conseguiu abrir a sessão
+            ar.falhar(str(e), ti)
 
     for nome in os.listdir(pasta):
         if nome in ('gse.log', ar.ARQUIVO_SAIDA) or (nome.startswith('gse_') and nome.endswith('.png')):
@@ -87,7 +78,7 @@ def extrair_prj_gse(**_):
         prints = sorted(n for n in os.listdir(pasta) if n.startswith('gse_') and n.endswith('.png'))
         if prints:
             tg.foto(os.path.join(pasta, prints[-1]), prints[-1])
-        raise RuntimeError(resumo)
+        ar.falhar(resumo, ti)
 
     os.makedirs(PASTA_SAIDA, exist_ok=True)
     linhas = {}

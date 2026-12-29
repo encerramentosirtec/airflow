@@ -4,6 +4,9 @@ Extração dos relatórios MATERIAL UAR ATIVO e MATERIAL UAR ATUALIZADO do GSE.O
 
 O script que roda dentro da máquina remota é o include/remoto/oper.ps1 (grupo MCPSE, período de
 um ano atrás até hoje, regionais OESTE e SUDOESTE).
+
+Com -Modo pagamento, o mesmo script baixa os atendimentos do relatório Turma > Pagamento Turma, do dia
+1 do mês até hoje. Esses arquivos ficam em downloads/oper_pagamento.
 """
 import os
 import shutil
@@ -14,9 +17,10 @@ from src import acesso_remoto as ar
 
 PATH = os.getenv('AIRFLOW_HOME') or os.path.expanduser('~/airflow')
 SCRIPT_OPER = os.path.join(PATH, 'include', 'remoto', 'oper.ps1')
-FAVORITO_GSE = 'GSE Coelba - Forn'
 ARQUIVOS = ('uar_ativo.txt', 'uar_atualizado.txt')
 PASTA_SAIDA = os.path.join(PATH, 'downloads', 'oper')
+ARQUIVOS_PAGAMENTO = ('pagamento_oeste.txt', 'pagamento_sudoeste.txt')
+PASTA_PAGAMENTO = os.path.join(PATH, 'downloads', 'oper_pagamento')
 TEMPO_MAX_SCRIPT = 20 * 60          # o oper.ps1 leva ~2 min; folga para pesquisas lentas
 
 # Roda pelo Executar (Win+R) na máquina remota. Copia o script para o %TEMP% antes de rodar:
@@ -25,6 +29,7 @@ TEMPO_MAX_SCRIPT = 20 * 60          # o oper.ps1 leva ~2 min; folga para pesquis
 # O Executar aceita no máximo 259 caracteres.
 COMANDO_OPER = ('cmd /c copy /y \\\\tsclient\\remoto\\oper.ps1 "%TEMP%\\oper.ps1" >nul & '
                 'powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\oper.ps1" -Pasta \\\\tsclient\\remoto >\\\\tsclient\\remoto\\saida.txt 2>&1')
+COMANDO_PAGAMENTO = COMANDO_OPER.replace(' >\\\\tsclient', ' -Modo pagamento >\\\\tsclient')
 
 
 def _ultimas_linhas(caminho, n=10, codificacao='utf-8-sig'):
@@ -39,8 +44,10 @@ def _ler_relatorio(caminho):
     return pd.read_csv(caminho, sep='#', encoding='ISO-8859-1', skiprows=3, on_bad_lines='skip')
 
 
-def extrair_uar_oper(**_):
+def _rodar_oper(ti, nome, titulo, comando, tempo_max):
+    """Roda o oper.ps1 na máquina remota. Devolve a pasta com os arquivos gerados ou encerra a task com erro."""
     cfg = ar.config_remoto()
+    cfg['MOTIVO'] = f' (nova sessão para {titulo})'      # só aparece se a sessão tiver caído
     # sem usar a senha da rede no lugar: uma senha errada conta para o bloqueio do usuário no Oper
     senha_oper = ar._var('oper_password')
     if not senha_oper:
@@ -50,31 +57,19 @@ def extrair_uar_oper(**_):
     if not os.path.exists(SCRIPT_OPER):
         raise FileNotFoundError(f'script do Oper não encontrado: {SCRIPT_OPER}')
 
-    capturas = ar.preparar_pasta('capturas', 'oper')
-    pasta = ar.preparar_pasta('compartilhada', 'oper')       # vira \\tsclient\remoto na sessão
-    shutil.copy(SCRIPT_OPER, pasta)
-
+    capturas = ar.preparar_pasta('capturas', nome)
     with ar.trava_portal():
-        rdp = ar.baixar_rdps(cfg, tg, [FAVORITO_GSE], capturas)[FAVORITO_GSE]
-
-        # login do Oper (usuário sem o domínio e a senha do Oper); o oper.ps1 apaga ao ler
-        login = os.path.join(pasta, 'login_oper.txt')
-        with open(login, 'w', encoding='cp1252', newline='\r\n') as f:
-            f.write(f'{cfg["USUARIO"]}\n{senha_oper}\n')
-        os.chmod(login, 0o600)
         try:
-            status = ar.executar_script_remoto(cfg, tg, rdp, pasta, COMANDO_OPER, 'oper.status', 'oper.log',
-                                               TEMPO_MAX_SCRIPT, capturas)
-        finally:
-            if os.path.exists(login):            # se o script não chegou a ler, apaga aqui
-                os.remove(login)
-            if os.path.exists(rdp):
-                os.remove(rdp)
+            # login do Oper: usuário sem o domínio e a senha do Oper
+            status, pasta = ar.rodar_na_sessao(cfg, tg, SCRIPT_OPER, 'login_oper.txt', f'{cfg["USUARIO"]}\n{senha_oper}\n',
+                                               comando, 'oper.status', 'oper.log', tempo_max, capturas)
+        except RuntimeError as e:                # não conseguiu abrir a sessão
+            ar.falhar(str(e), ti)
 
     # guarda o log e os prints do script junto com as capturas
-    for nome in os.listdir(pasta):
-        if nome in ('oper.log', 'saida.txt') or (nome.startswith('oper_') and nome.endswith('.png')):
-            shutil.copy(os.path.join(pasta, nome), capturas)
+    for arq in os.listdir(pasta):
+        if arq in ('oper.log', 'saida.txt') or (arq.startswith('oper_') and arq.endswith('.png')):
+            shutil.copy(os.path.join(pasta, arq), capturas)
     ar.log(f'Status do Oper: {status}')
     saida = _ultimas_linhas(os.path.join(pasta, 'saida.txt'), 20, 'cp850')   # página de código do cmd
     if not os.path.exists(os.path.join(pasta, 'oper.log')):      # o mesmo conteúdo do oper.log: só serve se ele faltar
@@ -82,17 +77,23 @@ def extrair_uar_oper(**_):
             print('   saida.txt | ' + linha)
 
     if status != 'OK':
-        resumo = f'Extração UAR (Oper): {status or "sem resposta do script (tempo esgotado)"}'
+        resumo = f'Extração do Oper, {titulo}: {status or "sem resposta do script (tempo esgotado)"}'
         ultimas = _ultimas_linhas(os.path.join(pasta, 'oper.log'), 8) or saida[-8:]
         causa_conhecida = any(t in (status or '') for t in ('BLOQUEADO', 'SENHA EXPIRADA'))
         if ultimas and not causa_conhecida:
             resumo += '\n\nÚltimos passos do script:\n' + '\n'.join(ultimas)
         tg.msg(resumo)
-        # só o último print; os demais ficam em acesso_remoto/capturas/oper
+        # só o último print; os demais ficam em acesso_remoto/capturas/<nome>
         prints = sorted(n for n in os.listdir(pasta) if n.startswith('oper_') and n.endswith('.png'))
         if prints:
             tg.foto(os.path.join(pasta, prints[-1]), prints[-1])
-        raise RuntimeError(resumo)
+        ar.falhar(resumo, ti)
+    return pasta
+
+
+def extrair_uar_oper(ti=None, **_):
+    ar.conferir_login_anterior(ti, ())
+    pasta = _rodar_oper(ti, 'oper', 'UAR', COMANDO_OPER, TEMPO_MAX_SCRIPT)
 
     # confere os arquivos antes de seguir
     os.makedirs(PASTA_SAIDA, exist_ok=True)
@@ -107,6 +108,23 @@ def extrair_uar_oper(**_):
         shutil.copy(origem, os.path.join(PASTA_SAIDA, nome))
         linhas[nome] = len(df)
         ar.log(f'{nome}: {len(df)} linha(s)')
+    return linhas
+
+
+def extrair_pagamento_oper(ti=None, **_):
+    ar.conferir_login_anterior(ti, ('extrair_uar_oper',))
+    pasta = _rodar_oper(ti, 'pagamento', 'pagamento turma', COMANDO_PAGAMENTO, 45 * 60)
+
+    os.makedirs(PASTA_PAGAMENTO, exist_ok=True)
+    linhas = {}
+    for nome in ARQUIVOS_PAGAMENTO:
+        origem = os.path.join(pasta, nome)
+        if not os.path.exists(origem) or os.path.getsize(origem) == 0:
+            raise RuntimeError(f'o Oper terminou OK, mas {nome} não foi gerado')
+        with open(origem, 'rb') as f:
+            linhas[nome] = sum(1 for linha in f if linha.strip())
+        shutil.copy(origem, os.path.join(PASTA_PAGAMENTO, nome))
+        ar.log(f'{nome}: {linhas[nome]} linha(s), contando o cabeçalho -> {PASTA_PAGAMENTO}')
     return linhas
 
 

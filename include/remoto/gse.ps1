@@ -97,7 +97,9 @@ public static class GseV1 {
     public static IntPtr Janela(string parte) {
         IntPtr achou = IntPtr.Zero;
         EnumWindows(delegate(IntPtr h, IntPtr l) {
-            if (IsWindowVisible(h) && Titulo(h).IndexOf(parte, StringComparison.OrdinalIgnoreCase) >= 0) { achou = h; return false; }
+            string t = Titulo(h);
+            if (IsWindowVisible(h) && t.IndexOf(parte, StringComparison.OrdinalIgnoreCase) >= 0
+                && t.IndexOf("GSE.Oper", StringComparison.OrdinalIgnoreCase) < 0) { achou = h; return false; }   // o Oper pode estar aberto
             return true;
         }, IntPtr.Zero);
         return achou;
