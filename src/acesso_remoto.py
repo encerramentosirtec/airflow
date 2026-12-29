@@ -277,6 +277,8 @@ def baixar_rdps(cfg, tg, favoritos, capturas):
                 if visivel('#passwordError') or visivel('#usernameError'):
                     page.screenshot(path=os.path.join(capturas, '00_erro_login.png'))
                     erro = page.inner_text('#passwordError' if visivel('#passwordError') else '#usernameError')
+                    tg.msg(f'Acesso remoto: login recusado pela Microsoft ({erro.strip()}). '
+                           'Confira a Variable remoto_password; não vou tentar de novo com essa senha.')
                     raise RuntimeError(f'Login recusado pela Microsoft: {erro}')
 
                 # tela sem ação conhecida por mais de 30 s: manda o print uma vez
@@ -321,7 +323,9 @@ def baixar_rdps(cfg, tg, favoritos, capturas):
                         break
                     page.wait_for_timeout(500)
                 if not downloads:
-                    page.screenshot(path=os.path.join(capturas, f'00_sem_download_{i}.png'))
+                    img = os.path.join(capturas, f'00_sem_download_{i}.png')
+                    page.screenshot(path=img)
+                    tg.foto(img, f'Portal: o clique em "{fav}" não baixou o arquivo de conexão (tela atual).')
                     raise RuntimeError(f'o clique em "{fav}" não baixou o .rdp')
                 destino = os.path.join(pasta_rdp, f'{i}.rdp')
                 downloads[0].save_as(destino)

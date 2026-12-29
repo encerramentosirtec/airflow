@@ -184,12 +184,25 @@ class Bots:
 
         # ProjetoId de cada projeto no Geoex
         itens = []
+        sem_acesso = []
         for n, projeto in enumerate(projetos, 1):
             info = self.geoex.consultar_projeto(projeto)
-            if not info['sucess'] or not info['data']:
-                raise Exception(f'Projeto {projeto} não encontrado no Geoex: {info}')
-            itens.append((info['data']['ProjetoId'], projeto))
-            print(f'{n}/{len(projetos)}: {projeto} -> {itens[-1][0]}')
+            if info['sucess'] and info['data']:
+                itens.append((info['data']['ProjetoId'], projeto))
+                print(f'{n}/{len(projetos)}: {projeto} -> {itens[-1][0]}')
+            elif info['sucess'] or info['status_code'] in (400, 404):
+                # o Geoex respondeu, mas não libera este projeto (ex.: não direcionado para a Sirtec no SAP).
+                # Ele fica fora do relatório e os outros seguem; volta sozinho quando for liberado
+                sem_acesso.append(projeto)
+                print(f'{n}/{len(projetos)}: {projeto} SEM ACESSO: {info["data"] or "projeto não encontrado"}')
+            else:
+                # cookie vencido, limite de consultas, Geoex fora do ar: não é problema do projeto
+                raise Exception(f'Falha ao consultar {projeto} no Geoex: {info}')
+
+        if sem_acesso:
+            print(f'ATENÇÃO: {len(sem_acesso)} projeto(s) fora do relatório: {", ".join(sem_acesso)}')
+        if not itens:
+            raise Exception(f'O Geoex não liberou nenhum dos {len(projetos)} projetos da aba Infos.')
 
         # Relatório Processos com HRO (Nota Comercial) só com esses projetos
         download = self.geoex.baixar_relatorio(id_relatorio_hro(itens), 'hro', 'downloads')

@@ -35,7 +35,7 @@ default_args = {
 }
 
 with DAG(
-    dag_id='extrai_uar_oper',
+    dag_id='extrai_oper_gse',
     tags=['manut', 'remoto'],
     schedule='10 7,12 * * 1-5',      # dias úteis 07:10 e 12:10, horários em que dá para aprovar no app
     default_args=default_args,

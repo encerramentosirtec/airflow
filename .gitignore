@@ -50,3 +50,4 @@ acesso_remoto/
 include/remoto/pagamento_oeste.txt
 include/remoto/pagamento_sudoeste.txt
 include/remoto/relatorio_pagamento.txt
+include/remoto/oper.status
