@@ -79,7 +79,7 @@ def atualizar_base_prj():
     """
     try:
         pasta = DRIVE.buscar_pasta_por_nome(PASTA_DRIVE)
-        # DRIVE.baixar_arquivo('prj.csv', arquivo_id=pasta)
+        DRIVE.baixar_arquivo('prj.csv', arquivo_id=pasta)
 
         df = pd.read_csv(os.path.join(PATH, 'downloads/prj.csv'), sep=';', on_bad_lines=_corrigir_csv, encoding='utf-8', engine='python')
         df = df.iloc[:, [0, 11, 19]]  # Colunas A, L e T

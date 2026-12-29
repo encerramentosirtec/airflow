@@ -518,50 +518,64 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=2, espera=40):
 
 
 def _eventos(log_windows, ids):
-    return ('powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName=\'' + log_windows + "\';Id=" + ids
-            + ';StartTime=(Get-Date).AddMinutes(-15)} | Format-List TimeCreated,Id,Message | Out-String -Width 300"')
+    return ("powershell -NoProfile -Command \"Get-WinEvent -FilterHashtable @{LogName='" + log_windows + "';Id=" + ids
+            + ";StartTime=(Get-Date).AddMinutes(-20)} | Format-List TimeCreated,Id,Message | Out-String -Width 300\"")
 
 
-# Só consultas e a cópia do arquivo: nada aqui executa o script
+# Só consultas: nada aqui executa nem altera o script de extração
 TESTES_DIAGNOSTICO = (
-    ('nome da máquina', 'hostname'),
-    ('copiar o script para a máquina', 'copy /y \\\\tsclient\\remoto\\oper.ps1 "%TEMP%\\oper.ps1"'),
-    ('abrir o PowerShell', 'powershell -NoProfile -Command "$PSVersionTable.PSVersion.ToString(); '
-                           '$ExecutionContext.SessionState.LanguageMode; Get-ExecutionPolicy -List | Out-String"'),
-    ('bloqueios do antivírus (15 min)', _eventos('Microsoft-Windows-Windows Defender/Operational', '1116,1117,1121,1126')),
-    ('bloqueios de programas (15 min)', _eventos('Microsoft-Windows-AppLocker/EXE and DLL', '8004')),
-    ('bloqueios de scripts (15 min)', _eventos('Microsoft-Windows-AppLocker/MSI and Script', '8007')),
+    ('maquina', 'hostname'),
+    ('ultimos comandos que chegaram ao Executar',
+     r'reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU'),
+    ('scripts na pasta temporaria', r'dir "%TEMP%\*.ps1"'),
+    ('PowerShell', 'powershell -NoProfile -Command "$PSVersionTable.PSVersion.ToString(); '
+                   '$ExecutionContext.SessionState.LanguageMode; Get-ExecutionPolicy -List | Out-String"'),
+    ('bloqueios do antivirus (20 min)', _eventos('Microsoft-Windows-Windows Defender/Operational', '1116,1117,1121,1126')),
+    ('bloqueios de programas (20 min)', _eventos('Microsoft-Windows-AppLocker/EXE and DLL', '8004')),
+    ('bloqueios de scripts (20 min)', _eventos('Microsoft-Windows-AppLocker/MSI and Script', '8007')),
 )
 
 
-def diagnosticar(sessao, pasta, espera=45):
+def escrever_diagnostico(pasta):
+    """Grava o diag.cmd na pasta compartilhada. Ele responde em diag.txt e termina com a linha FIM."""
+    linhas = ['@echo off', r'set S=\\tsclient\remoto\diag.txt', 'echo inicio >%S%']
+    for nome, comando in TESTES_DIAGNOSTICO:
+        linhas += [f'echo ### {nome} >>%S%', f'{comando} >>%S% 2>&1']
+    linhas.append('echo FIM >>%S%')
+    with open(os.path.join(pasta, 'diag.cmd'), 'w', encoding='ascii', newline='\r\n') as f:
+        f.write('\n'.join(linhas) + '\n')
+
+
+def diagnosticar(sessao, pasta, espera=150):
     """
-    O comando não abriu: testa uma parte de cada vez, cada uma num cmd aberto antes, e mostra a resposta
-    no log. Se a janela for encerrada num teste, fica claro qual parte é bloqueada.
+    O comando não abriu: roda as consultas do diag.cmd e mostra as respostas no log. A linha digitada é
+    curta de propósito: num servidor lento, linhas longas chegaram com letras fora de ordem.
     """
-    log('Diagnóstico: testando cada parte separadamente...')
-    for n, (nome, comando) in enumerate(TESTES_DIAGNOSTICO, 1):
-        saida, fim_teste = (os.path.join(pasta, f'{x}_{n}.txt') for x in ('diag', 'fim'))
-        sessao.passos('tecla Escape; esperar 1; tecla super+r; esperar 3; digitar cmd; tecla Return; esperar 3')
-        sessao.digitar(f'({comando}) >\\\\tsclient\\remoto\\diag_{n}.txt 2>&1')
-        sessao.passos('tecla Return; esperar 1')
-        sessao.digitar(f'echo fim>\\\\tsclient\\remoto\\fim_{n}.txt')
-        sessao.passos('tecla Return')
-        limite = time.time() + espera
-        while time.time() < limite and not os.path.exists(fim_teste):
-            time.sleep(1)
-        terminou = os.path.exists(fim_teste)
-        sessao.print(f'teste_{n}')
-        log(f'Teste {n}, {nome}: ' + ('respondeu' if terminou else 'NÃO terminou (janela encerrada ou travada)'))
-        try:
-            with open(saida, encoding='cp850', errors='replace') as f:
-                for linha in [x.rstrip() for x in f.read().splitlines() if x.strip()][:40]:
-                    print('      ' + linha[:400])
-        except OSError:
-            print('      (sem resposta gravada)')
-        if terminou:
-            sessao.digitar('exit')
-            sessao.passos('tecla Return; esperar 1')
+    log('Diagnóstico: consultando a máquina remota...')
+    escrever_diagnostico(pasta)
+    resposta = os.path.join(pasta, 'diag.txt')
+    texto = ''
+    for _ in range(2):
+        sessao.passos('tecla Escape; esperar 2; tecla super+r; esperar 3; '
+                      r'digitar cmd /c \\tsclient\remoto\diag.cmd; esperar 1; print diagnostico; tecla Return')
+        fim = time.time() + espera
+        while time.time() < fim:
+            time.sleep(3)
+            if os.path.exists(resposta):
+                with open(resposta, encoding='cp850', errors='replace') as f:
+                    texto = f.read()
+                if texto.rstrip().endswith('FIM'):
+                    break
+            elif time.time() > fim - espera + 40:
+                break                       # nem começou: tenta mais uma vez
+        if texto:
+            break
+    if not texto:
+        log('O diagnóstico também não abriu na máquina remota (veja o print diagnostico).')
+    elif not texto.rstrip().endswith('FIM'):
+        log('O diagnóstico parou no meio: a última parte abaixo é a que não respondeu.')
+    for linha in [x.rstrip() for x in texto.splitlines() if x.strip()][:200]:
+        print('   diag | ' + linha[:400])
 
 
 def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, arquivo_log,

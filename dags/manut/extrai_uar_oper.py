@@ -21,7 +21,7 @@ from src.oper_uar import extrair_uar_oper, enviar_uar_drive
 default_args = {
     'depends_on_past': False,
     'owner': 'heli',
-    'retries': 0,                 # nova tentativa = nova aprovação no app; melhor avisar e rodar na mão
+    'retries': 2,                 # nova tentativa = nova aprovação no app; melhor avisar e rodar na mão
 }
 
 with DAG(
