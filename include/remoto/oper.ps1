@@ -956,8 +956,37 @@ function EsperarArquivo([string]$arq, [scriptblock]$aCadaVez, [int]$segundos, [i
     throw "tempo esgotado esperando o arquivo $(Split-Path $arq -Leaf) (último tamanho visto: $ant)"
 }
 
+function EnviarArquivo([string]$origem, [string]$destino) {
+    # Leva o arquivo para a pasta compartilhada. Na DAG vai compactado (fica umas 8 vezes menor) e o Airflow
+    # descompacta: a pasta passa por duas conexões remotas, e um arquivo grande leva vários minutos
+    if ($Pasta -like "\\tsclient\remoto*") {
+        $gz = "$origem.gz"
+        $destino = "$destino.gz"
+        $e = [System.IO.File]::OpenRead($origem)
+        $s = New-Object System.IO.Compression.GZipStream ([System.IO.File]::Create($gz)), ([System.IO.Compression.CompressionMode]::Compress)
+        try { $e.CopyTo($s) } finally { $s.Dispose(); $e.Dispose() }
+    } else { $gz = $origem }
+    $total = TamanhoArquivo $gz
+    Passo ("enviando {0} ({1:N0} bytes)" -f (Split-Path $destino -Leaf), $total)
+    $inicio = Get-Date; $aviso = 20; $feito = 0
+    $bloco = New-Object byte[] 65536
+    $e = [System.IO.File]::OpenRead($gz)
+    $s = [System.IO.File]::Create($destino)
+    try {
+        while (($n = $e.Read($bloco, 0, $bloco.Length)) -gt 0) {
+            $s.Write($bloco, 0, $n); $s.Flush(); $feito += $n
+            $passou = ((Get-Date) - $inicio).TotalSeconds
+            if ($passou -gt $aviso -and $feito -lt $total) { Log ("   enviados {0:N0} de {1:N0} bytes" -f $feito, $total); $aviso = $passou + 20 }
+        }
+    } finally { $s.Dispose(); $e.Dispose() }
+    $copiado = TamanhoArquivo $destino
+    if ($copiado -ne $total) { throw "o envio de $(Split-Path $destino -Leaf) ficou incompleto ($copiado de $total bytes)" }
+    if ($gz -ne $origem) { Remove-Item -LiteralPath $gz -Force -ErrorAction SilentlyContinue }
+    Passo ("enviado em {0:N0} s" -f ((Get-Date) - $inicio).TotalSeconds)
+}
+
 function TrazerArquivoGerado([string]$destino) {
-    # Copia para a pasta compartilhada o arquivo que o Oper gerou e apaga só esse arquivo da pasta dele
+    # Copia para $destino o arquivo que o Oper gerou e apaga só esse arquivo da pasta dele
     $origem = $script:arquivoGerado
     if (-not $origem -or $origem -eq $destino) { return }
     $script:arquivoGerado = $null
@@ -1074,8 +1103,10 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
     ExportarPara $rel $destino "Exportar Relatório" { [OperV1]::Clicar([OperV1]::FilhoComTexto($rel, "BUTTON", "Exportar Relatório")) }
 }
 
-function ExportarPara($rel, [string]$destino, [string]$descricao, [scriptblock]$clicar) {
-    # Clica em exportar, salva onde o Oper sugerir e traz o arquivo para $destino
+function ExportarPara($rel, [string]$destino, [string]$descricao, [scriptblock]$clicar, [string]$regional = "") {
+    # Clica em exportar, salva onde o Oper sugerir, confere o arquivo nesta máquina e só depois envia para $destino
+    $local = Join-Path $env:TEMP (Split-Path $destino -Leaf)
+    if (Test-Path $local) { Remove-Item $local -Force }
     $proc = [OperV1]::Processo($rel)
     $script:arquivoGerado = $null
     Passo $descricao
@@ -1100,7 +1131,7 @@ function ExportarPara($rel, [string]$destino, [string]$descricao, [scriptblock]$
             # plano B: pelo teclado (cola o caminho no campo do nome e confirma)
             Passo "salvar: usando o teclado"
             Print "salvar"
-            [System.Windows.Forms.Clipboard]::SetText($destino)
+            [System.Windows.Forms.Clipboard]::SetText($local)
             if (-not [OperV1]::TrazerParaFrente($dlg)) { Log "   a janela de salvar não veio para a frente" }
             Start-Sleep -Milliseconds 500
             [System.Windows.Forms.SendKeys]::SendWait("%n")       # Alt+N = campo "Nome"
@@ -1113,11 +1144,15 @@ function ExportarPara($rel, [string]$destino, [string]$descricao, [scriptblock]$
     }
 
     # fecha as mensagens que aparecerem no caminho (substituir arquivo?, "Arquivo ... gerado !")
-    $t2 = EsperarArquivo $destino { TratarPopups $proc; TrazerArquivoGerado $destino } 300
-    Passo ("exportado: $destino ({0:N0} bytes)" -f $t2)
+    $t2 = EsperarArquivo $local { TratarPopups $proc; TrazerArquivoGerado $local } 300
+    Passo ("exportado: $(Split-Path $destino -Leaf) ({0:N0} bytes)" -f $t2)
 
     # Mensagem "Arquivo ... gerado !": confirma, se ainda não foi
     Tentar { (TratarPopups $proc) -gt 0 } 5 | Out-Null
+
+    if ($regional) { ConferirRegional $local $regional }
+    EnviarArquivo $local $destino
+    Remove-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue
 }
 
 # ------------------------------------------------------------------ pagamento de EPS (Turma > Pagamento Turma)
@@ -1211,8 +1246,7 @@ function ExtrairPagamento($rel, [string]$regional) {
     $n = EsperarLista $listas[1] $proc $antes 600 "os atendimentos de $regional" $regional
     Passo "atendimentos de ${regional}: $n"
     Print ("pagamento_" + $regional.ToLower())
-    ExportarPara $rel $destino "Exportar Atendimentos" { [OperV1]::AcaoMsaa($rel, $PAPEL_BOTAO, "Exportar Atendimentos") }
-    ConferirRegional $destino $regional
+    ExportarPara $rel $destino "Exportar Atendimentos" { [OperV1]::AcaoMsaa($rel, $PAPEL_BOTAO, "Exportar Atendimentos") } $regional
 }
 
 # ------------------------------------------------------------------ principal

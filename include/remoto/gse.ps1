@@ -629,6 +629,35 @@ function PreencherUsuario($login, [string]$usuario) {
     return ($lido -eq $usuario)
 }
 
+function EnviarArquivo([string]$origem, [string]$destino) {
+    # Leva o arquivo para a pasta compartilhada. Na DAG vai compactado (fica umas 8 vezes menor) e o Airflow
+    # descompacta: a pasta passa por duas conexões remotas, e um arquivo grande leva vários minutos
+    if ($Pasta -like "\\tsclient\remoto*") {
+        $gz = "$origem.gz"
+        $destino = "$destino.gz"
+        $e = [System.IO.File]::OpenRead($origem)
+        $s = New-Object System.IO.Compression.GZipStream ([System.IO.File]::Create($gz)), ([System.IO.Compression.CompressionMode]::Compress)
+        try { $e.CopyTo($s) } finally { $s.Dispose(); $e.Dispose() }
+    } else { $gz = $origem }
+    $total = TamanhoArquivo $gz
+    Passo ("enviando {0} ({1:N0} bytes)" -f (Split-Path $destino -Leaf), $total)
+    $inicio = Get-Date; $aviso = 20; $feito = 0
+    $bloco = New-Object byte[] 65536
+    $e = [System.IO.File]::OpenRead($gz)
+    $s = [System.IO.File]::Create($destino)
+    try {
+        while (($n = $e.Read($bloco, 0, $bloco.Length)) -gt 0) {
+            $s.Write($bloco, 0, $n); $s.Flush(); $feito += $n
+            $passou = ((Get-Date) - $inicio).TotalSeconds
+            if ($passou -gt $aviso -and $feito -lt $total) { Log ("   enviados {0:N0} de {1:N0} bytes" -f $feito, $total); $aviso = $passou + 20 }
+        }
+    } finally { $s.Dispose(); $e.Dispose() }
+    $copiado = TamanhoArquivo $destino
+    if ($copiado -ne $total) { throw "o envio de $(Split-Path $destino -Leaf) ficou incompleto ($copiado de $total bytes)" }
+    if ($gz -ne $origem) { Remove-Item -LiteralPath $gz -Force -ErrorAction SilentlyContinue }
+    Passo ("enviado em {0:N0} s" -f ((Get-Date) - $inicio).TotalSeconds)
+}
+
 function TamanhoArquivo([string]$arq) {
     # -1 se não existir. O Windows cria e apaga um arquivo de teste ao salvar, então ele pode sumir entre uma olhada e outra
     try { $i = New-Object System.IO.FileInfo $arq; if ($i.Exists) { return $i.Length } } catch {}
@@ -948,9 +977,7 @@ function ExportarRelatorio($principal, [string]$tipo, [string]$nomeArq) {
         throw ("o GSE não usou a data {0:dd/MM/yyyy}: o projeto mais antigo de {1} é de {2:dd/MM/yyyy} ({3} registro(s))" -f $DataInicio, $nomeArq, $primeiro, $registros)
     }
 
-    Passo "copiando para $destino"
-    Copy-Item -LiteralPath $arq -Destination $destino -Force
-    if ((TamanhoArquivo $destino) -ne (TamanhoArquivo $arq)) { throw "a cópia de $nomeArq ficou incompleta" }
+    EnviarArquivo $arq $destino
     Remove-Item -LiteralPath $arq -Force
     Passo "exportado: $nomeArq"
 }

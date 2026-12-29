@@ -29,6 +29,7 @@ e o Chromium do Playwright (playwright install chromium).
 import contextlib
 import fcntl
 import glob
+import gzip
 import json
 import os
 import re
@@ -760,6 +761,10 @@ def rodar_na_sessao(cfg, tg, script, arquivo_login, texto_login, comando, arquiv
             log('Acompanhando o script remoto:')
             status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
             respondeu = os.path.exists(os.path.join(pasta, arquivo_status))
+            for gz in glob.glob(os.path.join(pasta, '*.gz')) if status == 'OK' else ():
+                with gzip.open(gz) as origem, open(gz[:-3], 'wb') as destino:      # confere o CRC ao ler
+                    shutil.copyfileobj(origem, destino)
+                os.remove(gz)
         else:
             status = 'ERRO: o comando não abriu na máquina remota (veja o diagnóstico no log da task)'
             diagnosticar(sessao, pasta)
