@@ -41,6 +41,11 @@ def _ler_relatorio(caminho):
 
 def extrair_uar_oper(**_):
     cfg = ar.config_remoto()
+    # sem usar a senha da rede no lugar: uma senha errada conta para o bloqueio do usuário no Oper
+    senha_oper = ar._var('oper_password')
+    if not senha_oper:
+        raise RuntimeError('Crie a Variable oper_password no Airflow com a senha do GSE.Oper '
+                           '(a remoto_password é só do portal e do Windows remoto)')
     tg = ar.Telegram(cfg['TELEGRAM_TOKEN'], cfg['TELEGRAM_CHAT_ID'])
     if not os.path.exists(SCRIPT_OPER):
         raise FileNotFoundError(f'script do Oper não encontrado: {SCRIPT_OPER}')
@@ -52,10 +57,10 @@ def extrair_uar_oper(**_):
     with ar.trava_portal():
         rdp = ar.baixar_rdps(cfg, tg, [FAVORITO_GSE], capturas)[FAVORITO_GSE]
 
-        # login do Oper (usuário sem o domínio e a senha da rede); o oper.ps1 apaga ao ler
+        # login do Oper (usuário sem o domínio e a senha do Oper); o oper.ps1 apaga ao ler
         login = os.path.join(pasta, 'login_oper.txt')
         with open(login, 'w', encoding='cp1252', newline='\r\n') as f:
-            f.write(f'{cfg["USUARIO"]}\n{cfg["SENHA"]}\n')
+            f.write(f'{cfg["USUARIO"]}\n{senha_oper}\n')
         os.chmod(login, 0o600)
         try:
             status = ar.executar_script_remoto(cfg, tg, rdp, pasta, COMANDO_OPER, 'oper.status', 'oper.log',
@@ -74,7 +79,7 @@ def extrair_uar_oper(**_):
     for linha in _ultimas_linhas(os.path.join(pasta, 'oper.log'), 150):
         print('   oper.log | ' + linha)
     saida = _ultimas_linhas(os.path.join(pasta, 'saida.txt'), 20, 'cp850')   # página de código do cmd
-    if status != 'OK':
+    if not os.path.exists(os.path.join(pasta, 'oper.log')):      # o mesmo conteúdo do oper.log: só serve se ele faltar
         for linha in saida:
             print('   saida.txt | ' + linha)
 

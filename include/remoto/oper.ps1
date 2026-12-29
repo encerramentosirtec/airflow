@@ -540,11 +540,11 @@ function LerLogin {
         if ($l.Count -lt 2 -or -not $l[1]) { throw "login_oper.txt sem a senha na 2a linha" }
         return @(($l[0].Trim() -replace '^.*\\', ''), $l[1])   # sem o AMER\ na frente
     }
-    # teste manual: Enter usa o usuário do Windows desta sessão; a senha é a da rede (AMER)
+    # teste manual: Enter usa o usuário do Windows desta sessão; a senha é a do Oper
     $u = Read-Host "Usuário do Oper [Enter = $env:USERNAME]"
     if (-not $u) { $u = $env:USERNAME }
     $u = $u -replace '^.*\\', ''   # sem o AMER\ na frente
-    $s = Read-Host "Senha (a mesma da rede)" -AsSecureString
+    $s = Read-Host "Senha do Oper" -AsSecureString
     $s = (New-Object System.Net.NetworkCredential("", $s)).Password
     # sem senha nem tenta: uma tentativa inválida conta para o bloqueio do usuário AMER
     if (-not $s) { throw "senha vazia: digite a senha no PowerShell quando ele pedir (aparecem asteriscos)" }
@@ -631,7 +631,7 @@ function VerificarAvisoExpirada([int]$idOper) {
         if ($txt -match 'senha.*(expir|vencid|venceu)|(expir|vencid|venceu).*senha|(alterar|altera..o|trocar|troca) (a |de |da )?(sua )?senha|password.*expired') {
             SoltarLog
             Print "senha_expirada"
-            throw ($AVISO_EXPIRADA -f "o Oper mostrou '$($txt.Trim())'")
+            throw "SENHA EXPIRADA: o Oper mostrou '$($txt.Trim())'. Troque a senha do Oper e atualize a Variable oper_password no Airflow antes de rodar de novo"
         }
     }
 }
@@ -671,7 +671,7 @@ function PreencherLogin([string]$usuario, [string]$senha) {
     # Isso não gasta tentativa de senha: o Conectar só é clicado depois, com tudo preenchido.
     for ($vez = 1; $vez -le 3; $vez++) {
         $inicio = Get-Date
-        Passo "login: abertura $vez de 3"
+        if ($vez -gt 1) { Passo "reabrindo o Oper: a tela de login tinha sumido" }
         $sessao = (Get-Process -Id $PID).SessionId
         $nome = [IO.Path]::GetFileNameWithoutExtension($Programa)
         $aberto = @(Get-Process -Name $nome -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessao })

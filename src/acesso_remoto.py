@@ -14,7 +14,8 @@ nunca a pasta do Airflow inteira.
 
 Variables do Airflow:
     remoto_usuario            usuário da rede, sem domínio (ex.: E926624)
-    remoto_password           senha da rede (o nome tem "password" para o Airflow mascarar)
+    remoto_password           senha da rede: portal e Windows remoto (o nome tem "password" para o Airflow mascarar)
+    oper_password             senha do GSE.Oper, só para a DAG extrai_uar_oper (diferente da senha da rede)
     remoto_telegram_chat_id   id do seu chat no Telegram (pegue com o @userinfobot)
   opcionais:
     remoto_dominio            padrão AMER
