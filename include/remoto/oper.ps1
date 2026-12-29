@@ -20,11 +20,12 @@ param(
     [string]$Programa = "D:\GSE\Oper\Oper.exe",
     [datetime]$DataInicio = (Get-Date).Date.AddYears(-1),
     [datetime]$DataFim = (Get-Date).Date,
-    # uar: as pesquisas acima. pagamento: Relatórios > Turma > Pagamento Turma, do dia 1 do mês até hoje
+    # uar: as pesquisas acima. pagamento: Relatórios > Turma > Pagamento Turma; sem -DataInicio, do dia 1 do mês
     [ValidateSet("uar", "pagamento")][string]$Modo = "uar"
 )
 
 $ErrorActionPreference = "Stop"
+$inicioInformado = $PSBoundParameters.ContainsKey("DataInicio")
 
 # Um por vez na sessão: dois ao mesmo tempo poderiam tentar o login em dobro
 $trava = New-Object System.Threading.Mutex($false, "Local\ExtracaoUarOper")
@@ -886,13 +887,21 @@ function Escolher($combo, [string]$texto, [string]$descricao) {
 function DigitarData($dtp, [datetime]$d, [string]$descricao) {
     $esperado = $d.ToString("dd/MM/yyyy")
     if ([OperV1]::LerData($dtp) -eq $esperado) { Log "$descricao já está $esperado"; return }
-    [OperV1]::CliqueReal($dtp, -10)              # clique no dia (início da caixa)
-    Start-Sleep -Milliseconds 500
-    [System.Windows.Forms.SendKeys]::SendWait($d.ToString("dd") + "{RIGHT}" + $d.ToString("MM") + "{RIGHT}" + $d.ToString("yyyy"))
-    Start-Sleep -Milliseconds 800
-    $lido = [OperV1]::LerData($dtp)
-    Passo "$descricao = $lido"
-    if ($lido -ne $esperado) { Print "data"; throw "$descricao ficou $lido em vez de $esperado" }
+    $dia = $d.ToString("dd")
+    $mesAno = "{RIGHT}" + $d.ToString("MM") + "{RIGHT}" + $d.ToString("yyyy")
+    # A caixa recusa um dia que não existe no mês que está na tela (ex.: 31 com abril na tela). Nesse caso,
+    # a segunda forma entra com o dia 01, acerta mês e ano e só então volta para o dia
+    foreach ($teclas in ($dia + $mesAno), ("01" + $mesAno + "{LEFT}{LEFT}" + $dia + "{RIGHT}")) {
+        [OperV1]::CliqueReal($dtp, -10)              # clique no dia (início da caixa)
+        Start-Sleep -Milliseconds 500
+        [System.Windows.Forms.SendKeys]::SendWait($teclas)
+        Start-Sleep -Milliseconds 800
+        $lido = [OperV1]::LerData($dtp)
+        Passo "$descricao = $lido"
+        if ($lido -eq $esperado) { return }
+    }
+    Print "data"
+    throw "$descricao ficou $lido em vez de $esperado"
 }
 
 # Confirma as mensagens do Oper ("Confirma pesquisa?", "Arquivo ... gerado !"): clica OK e registra o texto.
@@ -905,6 +914,7 @@ function TratarPopups($proc) {
         $ok = [OperV1]::FilhoComTexto($m, "Button", "OK")
         if ($ok -eq [IntPtr]::Zero) { $b = @([OperV1]::Filhos($m, "Button")); if ($b.Count) { $ok = $b[0] } }
         Log ("mensagem '{0}': {1} -> OK" -f [OperV1]::Titulo($m), $txt)
+        $script:ultimaMensagem = $txt
         # "Arquivo D:\...\REL_xxx.txt gerado !": guarda onde o Oper salvou
         if ($txt -match 'Arquivo\s+(\S.*?\.(?:txt|csv|xlsx?))\s+gerado') { $script:arquivoGerado = $Matches[1] }
         if ($ok -ne [IntPtr]::Zero) { [OperV1]::Clicar($ok) } else { [OperV1]::Fechar($m) }
@@ -1123,13 +1133,12 @@ function AbrirPagamento($principal) {
 }
 
 function ConsultarPagamento($rel) {
-    $hoje = (Get-Date).Date
-    $inicio = $hoje.AddDays(1 - $hoje.Day)
+    $inicio = if ($inicioInformado) { $DataInicio.Date } else { $DataFim.AddDays(1 - $DataFim.Day) }
     if (-not [OperV1]::TrazerParaFrente($rel)) { Log "   a janela do relatório não veio para a frente" }
     $datas = @([OperV1]::Filhos($rel, "SysDateTimePick32"))
     if ($datas.Count -ne 2) { Print "datas"; throw "esperava 2 datas no relatório de pagamento, achei $($datas.Count)" }
     DigitarData $datas[0] $inicio "início"
-    DigitarData $datas[1] $hoje "fim"
+    DigitarData $datas[1] $DataFim "fim"
     $grupo = @([OperV1]::Filhos($rel, "COMBOBOX"))[0]
     if ([OperV1]::LerTexto($grupo) -ne "Regional") { Escolher $grupo "Regional" "agrupamento" }
     $opcao = [OperV1]::FilhoComTexto($rel, "BUTTON", "Com e sem material")
@@ -1145,10 +1154,17 @@ function ConsultarPagamento($rel) {
 
 function EsperarLista($lista, $proc, [int]$antes, [int]$segundos, [string]$oque, [string]$regional = "") {
     # Espera a lista ter linhas e parar de mudar. Se já tinha linhas ($antes), dá um tempo para a troca acontecer
-    $inicio = Get-Date; $ant = -1; $iguais = 0; $aviso = 60
+    $inicio = Get-Date; $ant = -1; $iguais = 0; $vazias = 0; $aviso = 60
+    $script:ultimaMensagem = $null
     while (((Get-Date) - $inicio).TotalSeconds -lt $segundos) {
         TratarPopups $proc | Out-Null
-        $n = [OperV1]::ItensLista($lista)
+        $n = [OperV1]::ItensLista($lista)          # durante a consulta o Oper não responde, e esta linha espera
+        # respondeu com uma mensagem e a lista seguiu vazia: a consulta não vai trazer nada
+        if ($n -eq 0) { $vazias++ } else { $vazias = 0 }
+        if ($vazias -ge 30 -and $script:ultimaMensagem) {
+            Print "lista_vazia"
+            throw "o Oper respondeu '$($script:ultimaMensagem)' e não trouxe $oque"
+        }
         $passou = ((Get-Date) - $inicio).TotalSeconds
         if ($n -gt 0 -and $n -eq $ant) { $iguais++ } else { $iguais = 0 }
         if ($iguais -ge 3) {

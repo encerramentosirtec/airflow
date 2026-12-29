@@ -28,6 +28,7 @@ e o Chromium do Playwright (playwright install chromium).
 """
 import contextlib
 import fcntl
+import glob
 import json
 import os
 import re
@@ -560,18 +561,28 @@ def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
         acompanhar.olhar(fim=True)
 
 
+def _saidas(pasta):
+    return sorted(glob.glob(os.path.join(pasta, 'saida_*.txt')))
+
+
 def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
     """
-    Roda o comando pelo Executar (Win+R) e confere se ele abriu: o log ou o saida.txt aparece na pasta.
+    Roda o comando pelo Executar (Win+R) e confere se ele abriu: o log ou o arquivo de saída aparece na pasta.
     Às vezes a sessão ainda não aceita o Win+R; nesse caso tenta de novo.
+
+    O comando vai num .cmd da pasta compartilhada, e o Executar só chama esse arquivo: ele corta o que passa
+    de 259 caracteres, contados depois de trocar %TEMP% pelo caminho completo (que muda com o nº da sessão).
+    Os arquivos têm nome novo a cada tentativa, para não disputar com um comando anterior ainda aberto.
     """
-    sinais = [os.path.join(pasta, n) for n in (arquivo_log, ARQUIVO_SAIDA)]
+    linha = comando.removeprefix('cmd /c ')
     for n in range(1, tentativas + 1):
+        hora = f'{datetime.now():%H%M%S}'
+        with open(os.path.join(pasta, f'r{hora}.cmd'), 'w', encoding='ascii', newline='\r\n') as f:
+            f.write('@' + linha.replace(ARQUIVO_SAIDA, f'saida_{hora}.txt') + '\n')
         modo = 'digitar' if n == 2 else 'colar'         # digitando, servidor lento já embaralhou o texto
         visivel = n == tentativas
-        if visivel:
-            # o mesmo comando, mas a janela fica aberta (/k) para o print mostrar o erro
-            comando = comando.replace('cmd /c ', 'cmd /k ', 1)
+        # na última, a janela fica aberta (/k) para o print mostrar o erro
+        comando = f'cmd /{"k" if visivel else "c"} \\\\tsclient\\remoto\\r{hora}.cmd'
         log(f'Abrindo o script na máquina remota (tentativa {n} de {tentativas}, {modo}'
             f'{", janela aberta" if visivel else ""})...')
         # Escape fecha o aviso do Citrix Receiver que às vezes aparece (ou o Executar que ficou aberto).
@@ -580,7 +591,7 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
                       f'print executar_{n}; tecla Return; esperar 2; print depois_do_enter_{n}')
         fim = time.time() + espera
         while time.time() < fim:
-            if any(os.path.exists(c) for c in sinais):
+            if os.path.exists(os.path.join(pasta, arquivo_log)) or _saidas(pasta):
                 log('O script abriu.')
                 return True
             if not sessao.viva():
@@ -753,6 +764,8 @@ def rodar_na_sessao(cfg, tg, script, arquivo_login, texto_login, comando, arquiv
             status = 'ERRO: o comando não abriu na máquina remota (veja o diagnóstico no log da task)'
             diagnosticar(sessao, pasta)
             diagnosticado = True
+        if _saidas(pasta):                       # nome fixo para quem lê depois
+            shutil.copyfile(_saidas(pasta)[-1], os.path.join(pasta, ARQUIVO_SAIDA))
         # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
         tem_print = any(n.lower().endswith('.png') for n in os.listdir(pasta))
         sessao.print('final', enviar=status != 'OK' and not diagnosticado and not (status and tem_print))

@@ -8,13 +8,15 @@ Para só conferir, sem gravar nada (no servidor, com o venv ativo, na pasta do A
 """
 import csv
 import os
+import re
 import unicodedata
+from datetime import datetime
 
 import pandas as pd
 
 import src.spreadsheets as sh
 from src import acesso_remoto as ar
-from src.oper_uar import ARQUIVOS_PAGAMENTO, PASTA_PAGAMENTO
+from src.oper_uar import ARQUIVOS_PAGAMENTO, PASTA_PAGAMENTO, registrar_pagamento
 
 CREDENCIAL = 'causal_scarab.json'        # precisa ser editora das planilhas das bases
 ABA = 'Ocorrências'
@@ -51,6 +53,19 @@ def ler_pagamento(caminhos):
     if abertas.any():
         ar.log(f'{abertas.sum()} atendimento(s) ainda sem data de encerramento: entram quando forem encerrados')
     return ocs[~abertas].sort_values('DH Enceram').drop_duplicates(subset='OC').reset_index(drop=True)
+
+
+def ultimo_dia(caminhos):
+    """Até que dia vão os relatórios. Está na 2ª linha de cada um: #01/12/2026 a 29/12/2026##"""
+    dias = []
+    for caminho in caminhos:
+        with open(caminho, encoding='utf-8-sig') as f:
+            periodo = re.search(r'\ba (\d{2}/\d{2}/\d{4})', f.readline() + f.readline())
+        if not periodo:
+            ar.log(f'(não achei o período na 2ª linha de {os.path.basename(caminho)})')
+            return None
+        dias.append(datetime.strptime(periodo.group(1), '%d/%m/%Y').date())
+    return min(dias)
 
 
 def _montar_linhas(ocs, operacao):
@@ -95,7 +110,9 @@ def atualizar_planilhas_ocs(simular=False, **_):
     from src.google_sheets import GoogleSheets
 
     google = GoogleSheets(CREDENCIAL)
-    ocs = ler_pagamento([os.path.join(PASTA_PAGAMENTO, n) for n in ARQUIVOS_PAGAMENTO])
+    caminhos = [os.path.join(PASTA_PAGAMENTO, n) for n in ARQUIVOS_PAGAMENTO]
+    fim = ultimo_dia(caminhos)
+    ocs = ler_pagamento(caminhos)
     ar.log(f'{len(ocs)} OC(s) da Sirtec no relatório')
 
     juncao = google.le_planilha(sh.MANUT_POSTAGEM, ABA)
@@ -144,6 +161,8 @@ def atualizar_planilhas_ocs(simular=False, **_):
     if erros:
         # a nova tentativa não repete o que já entrou
         raise RuntimeError('planilhas não atualizadas: ' + ' | '.join(erros))
+    if fim:
+        registrar_pagamento(fim)          # na virada do mês, o próximo relatório começa neste dia
     return incluidas
 
 

@@ -6,10 +6,12 @@ O script que roda dentro da máquina remota é o include/remoto/oper.ps1 (grupo 
 um ano atrás até hoje, regionais OESTE e SUDOESTE).
 
 Com -Modo pagamento, o mesmo script baixa os atendimentos do relatório Turma > Pagamento Turma, do dia
-1 do mês até hoje. Esses arquivos ficam em downloads/oper_pagamento.
+1 do mês até hoje. Se o último relatório for de antes do dia 1, o período começa no dia dele. Os arquivos
+ficam em downloads/oper_pagamento.
 """
 import os
 import shutil
+from datetime import date
 
 import pandas as pd
 
@@ -29,7 +31,8 @@ TEMPO_MAX_SCRIPT = 20 * 60          # o oper.ps1 leva ~2 min; folga para pesquis
 # O Executar aceita no máximo 259 caracteres.
 COMANDO_OPER = ('cmd /c copy /y \\\\tsclient\\remoto\\oper.ps1 "%TEMP%\\oper.ps1" >nul & '
                 'powershell -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\\oper.ps1" -Pasta \\\\tsclient\\remoto >\\\\tsclient\\remoto\\saida.txt 2>&1')
-COMANDO_PAGAMENTO = COMANDO_OPER.replace(' >\\\\tsclient', ' -Modo pagamento >\\\\tsclient')
+# Data (AAAA-MM-DD) do último relatório de pagamento cujas OCs entraram nas planilhas
+ULTIMO_PAGAMENTO = os.path.join(ar.BASE, 'ultimo_pagamento.txt')
 
 
 def _ultimas_linhas(caminho, n=10, codificacao='utf-8-sig'):
@@ -111,9 +114,35 @@ def extrair_uar_oper(ti=None, **_):
     return linhas
 
 
+def inicio_pagamento(hoje=None):
+    """Dia 1 do mês ou, se o último relatório que entrou nas planilhas for de antes disso, o dia dele."""
+    dia1 = (hoje or date.today()).replace(day=1)
+    try:
+        with open(ULTIMO_PAGAMENTO) as f:
+            return min(date.fromisoformat(f.read().strip()), dia1)
+    except FileNotFoundError:
+        return dia1
+    except ValueError as e:
+        raise RuntimeError(f'{ULTIMO_PAGAMENTO} deve ter só uma data no formato AAAA-MM-DD ({e})')
+
+
+def comando_pagamento(inicio):
+    return COMANDO_OPER.replace(' >\\\\tsclient', f' -Modo pagamento -DataInicio {inicio:%Y-%m-%d} >\\\\tsclient')
+
+
+def registrar_pagamento(dia):
+    os.makedirs(ar.BASE, exist_ok=True)
+    with open(ULTIMO_PAGAMENTO + '.tmp', 'w') as f:
+        f.write(f'{dia:%Y-%m-%d}\n')
+    os.replace(ULTIMO_PAGAMENTO + '.tmp', ULTIMO_PAGAMENTO)
+    ar.log(f'Último relatório nas planilhas: {dia:%d/%m/%Y}')
+
+
 def extrair_pagamento_oper(ti=None, **_):
     ar.conferir_login_anterior(ti, ('extrair_uar_oper',))
-    pasta = _rodar_oper(ti, 'pagamento', 'pagamento turma', COMANDO_PAGAMENTO, 45 * 60)
+    inicio = inicio_pagamento()
+    ar.log(f'Período do relatório: {inicio:%d/%m/%Y} até hoje')
+    pasta = _rodar_oper(ti, 'pagamento', 'pagamento turma', comando_pagamento(inicio), 45 * 60)
 
     os.makedirs(PASTA_PAGAMENTO, exist_ok=True)
     linhas = {}
