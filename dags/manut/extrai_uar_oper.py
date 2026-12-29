@@ -27,7 +27,7 @@ default_args = {
 with DAG(
     dag_id='extrai_uar_oper',
     tags=['manut', 'remoto'],
-    schedule='47 7 * * 1-5',      # dias úteis 07:47, horário em que dá para aprovar no app
+    schedule='10 7,12 * * 1-5',      # dias úteis 07:47, horário em que dá para aprovar no app
     default_args=default_args,
     start_date=datetime(2026, 12, 23, tzinfo=pendulum.timezone("America/Sao_Paulo")),
     max_active_runs=1,
