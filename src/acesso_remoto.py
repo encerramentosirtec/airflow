@@ -397,11 +397,14 @@ class SessaoRdp:
                 self.focar()
                 self.x('xdotool', 'key', '--clearmodifiers', 'ctrl+v')
             elif cmd == 'digitar':
-                # tecla por tecla: não depende da área de transferência entre as duas máquinas
-                self.focar()
-                self.x('xdotool', 'type', '--clearmodifiers', '--delay', '40', arg)
+                self.digitar(arg)
             else:
                 raise ValueError(f'passo desconhecido: {passo}')
+
+    def digitar(self, texto):
+        """Tecla por tecla: não depende da área de transferência entre as duas máquinas."""
+        self.focar()
+        self.x('xdotool', 'type', '--clearmodifiers', '--delay', '40', texto)
 
     def viva(self):
         return self.rdp is not None and self.rdp.poll() is None
@@ -483,7 +486,7 @@ def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
         acompanhar.olhar(fim=True)
 
 
-def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
+def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=2, espera=40):
     """
     Roda o comando pelo Executar (Win+R) e confere se ele abriu: o log ou o saida.txt aparece na pasta.
     Às vezes a sessão ainda não aceita o Win+R; nesse caso tenta de novo.
@@ -514,28 +517,51 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
     return False
 
 
-def diagnosticar(sessao, pasta):
+def _eventos(log_windows, ids):
+    return ('powershell -NoProfile -Command "Get-WinEvent -FilterHashtable @{LogName=\'' + log_windows + "\';Id=" + ids
+            + ';StartTime=(Get-Date).AddMinutes(-15)} | Format-List TimeCreated,Id,Message | Out-String -Width 300"')
+
+
+# Só consultas e a cópia do arquivo: nada aqui executa o script
+TESTES_DIAGNOSTICO = (
+    ('nome da máquina', 'hostname'),
+    ('copiar o script para a máquina', 'copy /y \\\\tsclient\\remoto\\oper.ps1 "%TEMP%\\oper.ps1"'),
+    ('abrir o PowerShell', 'powershell -NoProfile -Command "$PSVersionTable.PSVersion.ToString(); '
+                           '$ExecutionContext.SessionState.LanguageMode; Get-ExecutionPolicy -List | Out-String"'),
+    ('bloqueios do antivírus (15 min)', _eventos('Microsoft-Windows-Windows Defender/Operational', '1116,1117,1121,1126')),
+    ('bloqueios de programas (15 min)', _eventos('Microsoft-Windows-AppLocker/EXE and DLL', '8004')),
+    ('bloqueios de scripts (15 min)', _eventos('Microsoft-Windows-AppLocker/MSI and Script', '8007')),
+)
+
+
+def diagnosticar(sessao, pasta, espera=45):
     """
-    O comando não abriu: descobre em qual máquina a sessão caiu e se ela consegue gravar na pasta
-    compartilhada, e mostra o fim do log da conexão.
+    O comando não abriu: testa uma parte de cada vez, cada uma num cmd aberto antes, e mostra a resposta
+    no log. Se a janela for encerrada num teste, fica claro qual parte é bloqueada.
     """
-    log('Diagnóstico da máquina remota e da pasta compartilhada...')
-    sessao.passos('tecla Escape; esperar 2; tecla super+r; esperar 3; '
-                  'digitar cmd /k hostname & hostname >\\\\tsclient\\remoto\\maquina.txt & dir \\\\tsclient\\remoto; '
-                  'esperar 1; tecla Return; esperar 20')
-    sessao.print('diagnostico')
-    try:
-        with open(os.path.join(pasta, 'maquina.txt'), errors='replace') as f:
-            nome = f.read().strip()
-        log(f'Máquina: {nome or "?"}. Gravar na pasta compartilhada: ' + ('funciona' if nome else 'criou o arquivo, mas vazio'))
-    except OSError:
-        log('Gravar na pasta compartilhada: NÃO funciona nesta máquina (o nome dela está no print diagnostico)')
-    try:
-        with open(sessao.log_rdp.name, errors='replace') as f:
-            for linha in f.read().strip().splitlines()[-25:]:
-                print('   xfreerdp | ' + linha)
-    except OSError as e:
-        log(f'(não consegui ler o log do xfreerdp: {e})')
+    log('Diagnóstico: testando cada parte separadamente...')
+    for n, (nome, comando) in enumerate(TESTES_DIAGNOSTICO, 1):
+        saida, fim_teste = (os.path.join(pasta, f'{x}_{n}.txt') for x in ('diag', 'fim'))
+        sessao.passos('tecla Escape; esperar 1; tecla super+r; esperar 3; digitar cmd; tecla Return; esperar 3')
+        sessao.digitar(f'({comando}) >\\\\tsclient\\remoto\\diag_{n}.txt 2>&1')
+        sessao.passos('tecla Return; esperar 1')
+        sessao.digitar(f'echo fim>\\\\tsclient\\remoto\\fim_{n}.txt')
+        sessao.passos('tecla Return')
+        limite = time.time() + espera
+        while time.time() < limite and not os.path.exists(fim_teste):
+            time.sleep(1)
+        terminou = os.path.exists(fim_teste)
+        sessao.print(f'teste_{n}')
+        log(f'Teste {n}, {nome}: ' + ('respondeu' if terminou else 'NÃO terminou (janela encerrada ou travada)'))
+        try:
+            with open(saida, encoding='cp850', errors='replace') as f:
+                for linha in [x.rstrip() for x in f.read().splitlines() if x.strip()][:40]:
+                    print('      ' + linha[:400])
+        except OSError:
+            print('      (sem resposta gravada)')
+        if terminou:
+            sessao.digitar('exit')
+            sessao.passos('tecla Return; esperar 1')
 
 
 def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, arquivo_log,
@@ -554,7 +580,7 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
             log('Acompanhando o script remoto:')
             status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
         else:
-            status = 'ERRO: o comando não abriu na máquina remota em 3 tentativas (o motivo deve estar no print "erro_do_comando")'
+            status = 'ERRO: o comando não abriu na máquina remota (veja o diagnóstico no log da task)'
             diagnosticar(sessao, pasta)
             diagnosticado = True
         # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
