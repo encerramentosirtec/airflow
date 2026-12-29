@@ -321,6 +321,9 @@ public static class OperV1 {
             if (Classe(c) == "Edit") campo = c;
             else { var e = Filhos(c, "Edit"); if (e.Count > 0) campo = e[0]; }
         }
+        // janela "Salvar" nova: o nome é um Edit de id 1001 dentro de um ComboBox (a barra de endereço tem o mesmo id, mas não é Edit)
+        if (campo == IntPtr.Zero)
+            foreach (var e in Filhos(dlg, "Edit")) if (Classe(e) == "Edit" && GetDlgCtrlID(e) == 1001 && Classe(GetParent(e)) == "ComboBox") { campo = e; break; }
         if (campo == IntPtr.Zero) campo = GetDlgItem(dlg, 0x480);   // diálogo no estilo antigo
         if (campo == IntPtr.Zero) return false;
         Texto(campo, caminho);
@@ -881,6 +884,27 @@ function ClicarConferindo($botao, [scriptblock]$mudou, [string]$descricao) {
     throw "$descricao não funcionou"
 }
 
+function TamanhoArquivo([string]$arq) {
+    # -1 se não existir. O Windows cria e apaga um arquivo de teste ao salvar, então ele pode sumir entre uma olhada e outra
+    try { $i = New-Object System.IO.FileInfo $arq; if ($i.Exists) { return $i.Length } } catch {}
+    return -1
+}
+
+function EsperarArquivo([string]$arq, [scriptblock]$aCadaVez, [int]$segundos, [int]$pausa = 2) {
+    # Espera o arquivo existir, ter conteúdo e ficar com o mesmo tamanho em 3 conferências seguidas
+    $fim = (Get-Date).AddSeconds($segundos); $ant = -1; $iguais = 0
+    while ((Get-Date) -lt $fim) {
+        & $aCadaVez | Out-Null
+        $t = TamanhoArquivo $arq
+        if ($t -gt 0 -and $t -eq $ant) { $iguais++ } else { $iguais = 0 }
+        if ($iguais -ge 3) { return $t }
+        $ant = $t
+        Start-Sleep -Seconds $pausa
+    }
+    Print "sem_arquivo"
+    throw "tempo esgotado esperando o arquivo $(Split-Path $arq -Leaf) (último tamanho visto: $ant)"
+}
+
 function ExtrairPesquisa($rel, [string]$pesquisa) {
     # MATERIAL UAR ATIVO -> uar_ativo.txt ; MATERIAL UAR ATUALIZADO -> uar_atualizado.txt
     $nomeArq = ((($pesquisa -replace '^MATERIAL\s+', '') -replace '[^\w]+', '_').Trim('_')).ToLower() + ".txt"
@@ -992,13 +1016,13 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
 
     # Preenche o caminho completo no campo "Nome" e clica em Salvar
     $ok = [OperV1]::PreencherSalvar($dlg, $destino)
-    if ($ok) { Passo "salvar: nome preenchido e Salvar clicado"; Start-Sleep -Seconds 3 }
+    if ($ok) { Passo "salvar: nome preenchido e Salvar clicado"; Tentar { TratarPopups $proc | Out-Null; -not [OperV1]::IsWindowVisible($dlg) } 20 | Out-Null }
     if (-not $ok -or [OperV1]::IsWindowVisible($dlg)) {
         # plano B: pelo teclado (cola o caminho no campo do nome e confirma)
         Passo "salvar: usando o teclado"
         Print "salvar"
         [System.Windows.Forms.Clipboard]::SetText($destino)
-        [OperV1]::SetForegroundWindow($dlg) | Out-Null
+        if (-not [OperV1]::TrazerParaFrente($dlg)) { Log "   a janela de salvar não veio para a frente" }
         Start-Sleep -Milliseconds 500
         [System.Windows.Forms.SendKeys]::SendWait("%n")       # Alt+N = campo "Nome"
         Start-Sleep -Milliseconds 300
@@ -1008,13 +1032,12 @@ function ExtrairPesquisa($rel, [string]$pesquisa) {
         [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
     }
 
-    Esperar { if ((Test-Path $destino) -and (Get-Item $destino).Length -gt 0) { $true } } 300 "o arquivo $nomeArq" | Out-Null
-    # espera o tamanho parar de mudar
-    do { $t1 = (Get-Item $destino).Length; Start-Sleep -Seconds 2; $t2 = (Get-Item $destino).Length } while ($t1 -ne $t2)
+    # fecha as mensagens que aparecerem no caminho (substituir arquivo?, "Arquivo ... gerado !")
+    $t2 = EsperarArquivo $destino { TratarPopups $proc } 300
     Passo ("exportado: $destino ({0:N0} bytes)" -f $t2)
 
-    # Mensagem "Arquivo ... gerado !": confirma
-    Tentar { (TratarPopups $proc) -gt 0 } 10 | Out-Null
+    # Mensagem "Arquivo ... gerado !": confirma, se ainda não foi
+    Tentar { (TratarPopups $proc) -gt 0 } 5 | Out-Null
 }
 
 # ------------------------------------------------------------------ principal
