@@ -44,6 +44,7 @@ PORTAL_URL = 'https://acessodigitalforn.neoenergia.com/logon/LogonPoint/tmindex.
 RESOLUCAO = '1600x900'
 SENHA_EXPIRADA = ('SENHA EXPIRADA: {onde} pediu a troca da senha da rede. Troque a senha e atualize a '
                   'Variable remoto_password no Airflow antes de rodar de novo.')
+ARQUIVO_SAIDA = 'saida.txt'       # saída do comando remoto, criada assim que ele abre
 TEMPO_MAX_INICIO = 4 * 60          # o script remoto precisa criar o log dentro deste tempo
 
 # Depois de conectar: espera, confirma a mensagem de aviso com Enter, espera a área de trabalho
@@ -413,6 +414,40 @@ class SessaoRdp:
             self.log_rdp.close()
 
 
+class AcompanharLog:
+    """Repete no log da task cada linha nova do log do script remoto, na hora em que ela aparece."""
+    AVISAR_PARADO = 60                  # sem linha nova por este tempo (s): diz em que passo está
+
+    def __init__(self, caminho):
+        self.caminho = caminho
+        self.mostradas = 0
+        self.ultima = ''
+        self.mudou = self.avisou = time.time()
+
+    def olhar(self, fim=False):
+        try:
+            with open(self.caminho, encoding='utf-8-sig', errors='replace') as f:
+                texto = f.read()
+        except OSError:
+            texto = ''
+        linhas = texto.splitlines()
+        if texto and not texto.endswith('\n') and not fim:
+            linhas.pop()                # linha ainda sendo gravada: mostra na próxima vez
+        if len(linhas) < self.mostradas:
+            self.mostradas = 0          # o script recomeçou o log
+        novas = linhas[self.mostradas:]
+        for linha in novas:
+            print('   remoto | ' + linha, flush=True)
+        self.mostradas = len(linhas)
+        agora = time.time()
+        if novas:
+            self.ultima = novas[-1].strip()
+            self.mudou = self.avisou = agora
+        elif not fim and agora - self.avisou >= self.AVISAR_PARADO:
+            log(f'... há {int(agora - self.mudou)} s em: {self.ultima or "esperando o script começar"}')
+            self.avisou = agora
+
+
 def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
     """Espera o script remoto gravar o arquivo de status. Devolve o texto dele ou None (tempo esgotado)."""
     caminho = os.path.join(pasta, arquivo_status)
@@ -420,23 +455,51 @@ def esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao):
     fim = time.time() + limite
     avisou_parado = False
     limite_inicio = time.time() + TEMPO_MAX_INICIO
-    while time.time() < fim:
-        if not sessao.viva():
-            raise RuntimeError('a sessão RDP fechou antes do script terminar')
-        # script sem avançar há 3 min: provavelmente uma janela esperando resposta -> print
-        if not avisou_parado and os.path.exists(caminho_log) \
-                and time.time() - os.path.getmtime(caminho_log) > 180:
-            sessao.print('parado_3min', enviar=True)
-            avisou_parado = True
-        if os.path.exists(caminho):
-            time.sleep(2)  # garante que terminou de gravar
-            with open(caminho, encoding='utf-8-sig', errors='replace') as f:
-                return f.read().strip()
-        # nem começou: não adianta esperar o tempo todo
-        if time.time() > limite_inicio and not os.path.exists(caminho_log):
-            return f'ERRO: o script remoto não começou em {TEMPO_MAX_INICIO // 60} min (não criou o {arquivo_log})'
-        time.sleep(5)
-    return None
+    acompanhar = AcompanharLog(caminho_log)
+    try:
+        while time.time() < fim:
+            acompanhar.olhar()
+            if not sessao.viva():
+                raise RuntimeError('a sessão RDP fechou antes do script terminar')
+            # script sem avançar há 3 min: provavelmente uma janela esperando resposta -> print
+            if not avisou_parado and os.path.exists(caminho_log) \
+                    and time.time() - os.path.getmtime(caminho_log) > 180:
+                sessao.print('parado_3min', enviar=True)
+                avisou_parado = True
+            if os.path.exists(caminho):
+                time.sleep(2)  # garante que terminou de gravar
+                with open(caminho, encoding='utf-8-sig', errors='replace') as f:
+                    return f.read().strip()
+            # nem começou: não adianta esperar o tempo todo
+            if time.time() > limite_inicio and not os.path.exists(caminho_log):
+                return f'ERRO: o script remoto não começou em {TEMPO_MAX_INICIO // 60} min (não criou o {arquivo_log})'
+            time.sleep(5)
+        return None
+    finally:
+        acompanhar.olhar(fim=True)
+
+
+def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
+    """
+    Roda o comando pelo Executar (Win+R) e confere se ele abriu: o log ou o saida.txt aparece na pasta.
+    Às vezes a sessão ainda não aceita o Win+R; nesse caso tenta de novo.
+    """
+    sinais = [os.path.join(pasta, n) for n in (arquivo_log, ARQUIVO_SAIDA)]
+    for n in range(1, tentativas + 1):
+        log(f'Abrindo o script na máquina remota (tentativa {n} de {tentativas})...')
+        # Escape fecha o aviso do Citrix Receiver que às vezes aparece (ou o Executar que ficou aberto)
+        sessao.passos(f'tecla Escape; esperar 2; tecla super+r; esperar 3; colar {comando}; '
+                      f'esperar 1; tecla Return')
+        fim = time.time() + espera
+        while time.time() < fim:
+            if any(os.path.exists(c) for c in sinais):
+                log('O script abriu.')
+                return True
+            if not sessao.viva():
+                raise RuntimeError('a sessão RDP fechou antes de o script abrir')
+            time.sleep(2)
+        sessao.print(f'script_nao_abriu_{n}')
+    return False
 
 
 def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, arquivo_log,
@@ -450,11 +513,11 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
     try:
         sessao.abrir(rdp_path)
         sessao.passos(cfg['PASSOS_POS_CONEXAO'])
-        # Escape fecha o aviso do Citrix Receiver que às vezes aparece
-        sessao.passos(f'tecla Escape; esperar 2; tecla super+r; esperar 3; colar {comando}; '
-                      f'esperar 1; tecla Return; esperar 5; print script_rodando')
-        log('Aguardando o script remoto...')
-        status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
+        if abrir_script(sessao, pasta, comando, arquivo_log):
+            log('Acompanhando o script remoto:')
+            status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
+        else:
+            status = 'ERRO: o comando não abriu na máquina remota em 3 tentativas (Win+R ou pasta compartilhada sem resposta)'
         # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
         tem_print = any(n.lower().endswith('.png') for n in os.listdir(pasta))
         sessao.print('final', enviar=status != 'OK' and not (status and tem_print))

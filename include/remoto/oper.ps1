@@ -24,6 +24,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Um por vez na sessão: dois ao mesmo tempo poderiam tentar o login em dobro
+$trava = New-Object System.Threading.Mutex($false, "Local\ExtracaoUarOper")
+try { $livre = $trava.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $livre = $true }
+if (-not $livre) { Write-Host "o oper.ps1 já está rodando nesta sessão; esta cópia não fez nada"; exit 2 }
+
 if (-not (Test-Path -LiteralPath $Pasta)) {
     # sessão sem a pasta compartilhada (teste rodando direto na máquina): usa a pasta do script
     Write-Host "Pasta $Pasta não encontrada, usando $PSScriptRoot"

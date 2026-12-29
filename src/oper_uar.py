@@ -76,8 +76,6 @@ def extrair_uar_oper(**_):
         if nome in ('oper.log', 'saida.txt') or (nome.startswith('oper_') and nome.endswith('.png')):
             shutil.copy(os.path.join(pasta, nome), capturas)
     ar.log(f'Status do Oper: {status}')
-    for linha in _ultimas_linhas(os.path.join(pasta, 'oper.log'), 150):
-        print('   oper.log | ' + linha)
     saida = _ultimas_linhas(os.path.join(pasta, 'saida.txt'), 20, 'cp850')   # página de código do cmd
     if not os.path.exists(os.path.join(pasta, 'oper.log')):      # o mesmo conteúdo do oper.log: só serve se ele faltar
         for linha in saida:
