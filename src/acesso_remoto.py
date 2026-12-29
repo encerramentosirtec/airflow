@@ -491,7 +491,12 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
     sinais = [os.path.join(pasta, n) for n in (arquivo_log, ARQUIVO_SAIDA)]
     for n in range(1, tentativas + 1):
         modo = 'colar' if n == 1 else 'digitar'         # se colar não funcionar, digita
-        log(f'Abrindo o script na máquina remota (tentativa {n} de {tentativas}, {modo})...')
+        visivel = n == tentativas
+        if visivel:
+            # o mesmo comando, mas a janela fica aberta (/k) para o print mostrar o erro
+            comando = comando.replace('cmd /c ', 'cmd /k ', 1)
+        log(f'Abrindo o script na máquina remota (tentativa {n} de {tentativas}, {modo}'
+            f'{", janela aberta" if visivel else ""})...')
         # Escape fecha o aviso do Citrix Receiver que às vezes aparece (ou o Executar que ficou aberto).
         # Os prints mostram se o Executar abriu com o comando e o que apareceu depois do Enter
         sessao.passos(f'tecla Escape; esperar 2; tecla super+r; esperar 3; {modo} {comando}; esperar 2; '
@@ -504,18 +509,27 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
             if not sessao.viva():
                 raise RuntimeError('a sessão RDP fechou antes de o script abrir')
             time.sleep(2)
+        if visivel:
+            sessao.print('erro_do_comando', enviar=True)
     return False
 
 
-def diagnosticar(sessao):
+def diagnosticar(sessao, pasta):
     """
-    O comando não abriu: pergunta à máquina remota quem ela é e se enxerga a pasta compartilhada,
-    manda o print e mostra o fim do log da conexão.
+    O comando não abriu: descobre em qual máquina a sessão caiu e se ela consegue gravar na pasta
+    compartilhada, e mostra o fim do log da conexão.
     """
-    log('Diagnóstico: nome da máquina e acesso à pasta compartilhada...')
+    log('Diagnóstico da máquina remota e da pasta compartilhada...')
     sessao.passos('tecla Escape; esperar 2; tecla super+r; esperar 3; '
-                  'digitar cmd /k hostname & dir \\\\tsclient\\remoto; esperar 1; tecla Return; esperar 20')
-    sessao.print('diagnostico', enviar=True)
+                  'digitar cmd /k hostname & hostname >\\\\tsclient\\remoto\\maquina.txt & dir \\\\tsclient\\remoto; '
+                  'esperar 1; tecla Return; esperar 20')
+    sessao.print('diagnostico')
+    try:
+        with open(os.path.join(pasta, 'maquina.txt'), errors='replace') as f:
+            nome = f.read().strip()
+        log(f'Máquina: {nome or "?"}. Gravar na pasta compartilhada: ' + ('funciona' if nome else 'criou o arquivo, mas vazio'))
+    except OSError:
+        log('Gravar na pasta compartilhada: NÃO funciona nesta máquina (o nome dela está no print diagnostico)')
     try:
         with open(sessao.log_rdp.name, errors='replace') as f:
             for linha in f.read().strip().splitlines()[-25:]:
@@ -540,8 +554,8 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
             log('Acompanhando o script remoto:')
             status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
         else:
-            status = 'ERRO: o comando não abriu na máquina remota em 3 tentativas (veja o print "diagnostico")'
-            diagnosticar(sessao)
+            status = 'ERRO: o comando não abriu na máquina remota em 3 tentativas (o motivo deve estar no print "erro_do_comando")'
+            diagnosticar(sessao, pasta)
             diagnosticado = True
         # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
         tem_print = any(n.lower().endswith('.png') for n in os.listdir(pasta))
