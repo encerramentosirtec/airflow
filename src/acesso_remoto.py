@@ -378,7 +378,7 @@ class SessaoRdp:
         self.x('xdotool', 'windowfocus', '--sync', self.janela)
 
     def passos(self, roteiro):
-        """Executa 'cmd arg; cmd arg; ...': esperar N | print NOME | tecla K | colar TEXTO."""
+        """Executa 'cmd arg; cmd arg; ...': esperar N | print NOME | tecla K | colar TEXTO | digitar TEXTO."""
         for passo in [p.strip() for p in roteiro.split(';') if p.strip()]:
             cmd, _, arg = passo.partition(' ')
             if cmd == 'esperar':
@@ -396,6 +396,10 @@ class SessaoRdp:
                 time.sleep(1)
                 self.focar()
                 self.x('xdotool', 'key', '--clearmodifiers', 'ctrl+v')
+            elif cmd == 'digitar':
+                # tecla por tecla: não depende da área de transferência entre as duas máquinas
+                self.focar()
+                self.x('xdotool', 'type', '--clearmodifiers', '--delay', '40', arg)
             else:
                 raise ValueError(f'passo desconhecido: {passo}')
 
@@ -486,10 +490,12 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
     """
     sinais = [os.path.join(pasta, n) for n in (arquivo_log, ARQUIVO_SAIDA)]
     for n in range(1, tentativas + 1):
-        log(f'Abrindo o script na máquina remota (tentativa {n} de {tentativas})...')
-        # Escape fecha o aviso do Citrix Receiver que às vezes aparece (ou o Executar que ficou aberto)
-        sessao.passos(f'tecla Escape; esperar 2; tecla super+r; esperar 3; colar {comando}; '
-                      f'esperar 1; tecla Return')
+        modo = 'colar' if n == 1 else 'digitar'         # se colar não funcionar, digita
+        log(f'Abrindo o script na máquina remota (tentativa {n} de {tentativas}, {modo})...')
+        # Escape fecha o aviso do Citrix Receiver que às vezes aparece (ou o Executar que ficou aberto).
+        # Os prints mostram se o Executar abriu com o comando e o que apareceu depois do Enter
+        sessao.passos(f'tecla Escape; esperar 2; tecla super+r; esperar 3; {modo} {comando}; esperar 2; '
+                      f'print executar_{n}; tecla Return; esperar 2; print depois_do_enter_{n}')
         fim = time.time() + espera
         while time.time() < fim:
             if any(os.path.exists(c) for c in sinais):
@@ -498,8 +504,24 @@ def abrir_script(sessao, pasta, comando, arquivo_log, tentativas=3, espera=40):
             if not sessao.viva():
                 raise RuntimeError('a sessão RDP fechou antes de o script abrir')
             time.sleep(2)
-        sessao.print(f'script_nao_abriu_{n}')
     return False
+
+
+def diagnosticar(sessao):
+    """
+    O comando não abriu: pergunta à máquina remota quem ela é e se enxerga a pasta compartilhada,
+    manda o print e mostra o fim do log da conexão.
+    """
+    log('Diagnóstico: nome da máquina e acesso à pasta compartilhada...')
+    sessao.passos('tecla Escape; esperar 2; tecla super+r; esperar 3; '
+                  'digitar cmd /k hostname & dir \\\\tsclient\\remoto; esperar 1; tecla Return; esperar 20')
+    sessao.print('diagnostico', enviar=True)
+    try:
+        with open(sessao.log_rdp.name, errors='replace') as f:
+            for linha in f.read().strip().splitlines()[-25:]:
+                print('   xfreerdp | ' + linha)
+    except OSError as e:
+        log(f'(não consegui ler o log do xfreerdp: {e})')
 
 
 def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, arquivo_log,
@@ -510,6 +532,7 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
     """
     sessao = SessaoRdp(cfg, tg, pasta, capturas)
     status = None
+    diagnosticado = False
     try:
         sessao.abrir(rdp_path)
         sessao.passos(cfg['PASSOS_POS_CONEXAO'])
@@ -517,10 +540,12 @@ def executar_script_remoto(cfg, tg, rdp_path, pasta, comando, arquivo_status, ar
             log('Acompanhando o script remoto:')
             status = esperar_status(pasta, arquivo_status, arquivo_log, limite, sessao)
         else:
-            status = 'ERRO: o comando não abriu na máquina remota em 3 tentativas (Win+R ou pasta compartilhada sem resposta)'
+            status = 'ERRO: o comando não abriu na máquina remota em 3 tentativas (veja o print "diagnostico")'
+            diagnosticar(sessao)
+            diagnosticado = True
         # se o script remoto já deixou o print do erro na pasta, não manda a mesma tela de novo
         tem_print = any(n.lower().endswith('.png') for n in os.listdir(pasta))
-        sessao.print('final', enviar=status != 'OK' and not (status and tem_print))
+        sessao.print('final', enviar=status != 'OK' and not diagnosticado and not (status and tem_print))
         sessao.passos(PASSOS_FECHAR)
     except Exception as e:
         log(f'ERRO: {e}')

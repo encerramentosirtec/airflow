@@ -18,9 +18,7 @@ param(
     [string[]]$Regionais = @("OESTE", "SUDOESTE"),
     [string]$Programa = "D:\GSE\Oper\Oper.exe",
     [datetime]$DataInicio = (Get-Date).Date.AddYears(-1),
-    [datetime]$DataFim = (Get-Date).Date,
-    # "Usuário já logado" por OUTRA pessoa (outro usuário do Windows): por padrão não derruba, para com erro
-    [switch]$ForcarLogin
+    [datetime]$DataFim = (Get-Date).Date
 )
 
 $ErrorActionPreference = "Stop"
@@ -742,19 +740,16 @@ function AbrirOperLogado {
             if ($tit -like "*logado*") {
                 # "Usuário já logado ... Usuário SO: xxx ... Continuar com o acesso ?" (Sim/Não)
                 $outro = if ($txt -match 'Usu.rio SO:\s*(\S+?)(?=\s|Data|$)') { $Matches[1] } else { "" }
-                $meu = $outro -and ($outro -ieq $env:USERNAME)
-                $sim = [OperV1]::PorId($m, 6); $nao = [OperV1]::PorId($m, 7)
-                if ($meu -or $ForcarLogin) {
-                    $porque = if ($meu) { "é o próprio usuário $outro (sessão antiga)" } else { "-ForcarLogin" }
-                    Passo "login: '$tit' ($txt1) -> continuar, $porque"
-                    if ($sim -eq [IntPtr]::Zero) { Print "login_mensagem"; throw "não achei o botão Sim na mensagem '$tit'" }
-                    [OperV1]::Clicar($sim)
-                    Start-Sleep -Seconds 2
-                    continue
-                }
-                Print "login_mensagem"
-                if ($nao -ne [IntPtr]::Zero) { [OperV1]::Clicar($nao) }
-                throw "o Oper está aberto com este login por outra pessoa (usuário do Windows '$outro'); não derrubei. Mensagem: $txt1. Para derrubar mesmo assim, rode com -ForcarLogin"
+                $outro = $outro -replace '^.*\\', ''        # sem o domínio na frente
+                $meu = $outro -and ($outro -ieq $env:USERNAME -or $outro -ieq $usuario)
+                $sim = [OperV1]::PorId($m, 6)
+                # "Sim" sempre: no Oper isso não derruba a outra sessão. Fica no log quem estava usando o login
+                $quem = if ($meu) { "sessão do próprio usuário" } else { "ATENÇÃO: login em uso pelo usuário do Windows '$outro'" }
+                Passo "login: '$tit' ($txt1) -> Sim, $quem"
+                if ($sim -eq [IntPtr]::Zero) { Print "login_mensagem"; throw "não achei o botão Sim na mensagem '$tit'" }
+                [OperV1]::Clicar($sim)
+                Start-Sleep -Seconds 2
+                continue
             }
             Print "login_mensagem"
             if ($txt1 -match 'bloquead') {
