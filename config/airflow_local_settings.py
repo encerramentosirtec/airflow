@@ -14,7 +14,7 @@ LIMITE_DAG = timedelta(hours=6)                  # soma de todas as tasks e tent
 # DAGs que rodam a cada minuto: uma execução travada segura todas as seguintes
 LIMITE_CURTO_TASK = timedelta(minutes=15)
 LIMITE_CURTO_DAG = timedelta(minutes=45)
-CURTAS = {'atualizar_prj', 'atualiza_uar', 'atualizar_mov_materiais'}
+CURTAS = {'atualizar_prj', 'atualiza_uar', 'atualizar_mov_materiais', 'rejeicoes', 'controladora_relatorios', 'relatorio-reservas', 'solar', 'git_pull', 'cookie-manut', 'asbuilt_gpm', 'asbuilt'}
 
 
 def task_policy(task):
