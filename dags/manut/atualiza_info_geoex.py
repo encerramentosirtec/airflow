@@ -20,6 +20,9 @@ GEOEX = Geoex('cookie_hugo.json')
 from src.google_sheets import GoogleSheets
 GS_SERVICE = GoogleSheets('causal_scarab.json')
 
+from src.progresso_task import Progresso
+PROJETOS_POR_PARTE = 25     # de quantos em quantos projetos o progresso é guardado
+
 
 def criar_linha_da_tabela_pastas_geoex(projeto):
     linha = list()
@@ -108,18 +111,29 @@ def criar_linha_da_tabela_pastas_geoex(projeto):
 
 
 
-def atualiza_base():
+def atualiza_base(**context):
     try:
+        # projetos já consultados por uma tentativa anterior desta execução
+        progresso = Progresso(context)
+        partes = progresso.ler('partes', 0)
+        consultados = {}
+        for n in range(partes):
+            consultados.update(progresso.ler(f'parte_{n}', {}))
+        if consultados:
+            print(f'Continuando: {len(consultados)} projeto(s) já consultados na tentativa anterior')
+
         planilha_online = GS_SERVICE.le_planilha(sh.MANUT_POSTAGEM, aba='Ocorrências')
         projetos = planilha_online['Projeto'].unique()
 
-        tabela = list()
+        novos = {}
         for projeto in projetos:
+            if str(projeto) in consultados:
+                continue
             while True:
                 linha = criar_linha_da_tabela_pastas_geoex(projeto)
                 print(projeto, linha)
                 if linha['status_code'] == 200:
-                    tabela.append(linha['data'])
+                    novos[str(projeto)] = linha['data']
                     break
                 elif linha['status_code'] == 429:
                     sleep(60)
@@ -127,10 +141,20 @@ def atualiza_base():
                 elif linha['status_code'] == 403:
                     raise Exception("Status 403: Atualizar autenticador.")
                 else:
-                    tabela.append(linha['data'])
+                    novos[str(projeto)] = linha['data']
                     break
-            
+
+            if len(novos) >= PROJETOS_POR_PARTE:
+                progresso.salvar(f'parte_{partes}', novos)
+                partes += 1
+                progresso.salvar('partes', partes)
+                consultados.update(novos)
+                novos = {}
+
             sleep(1.5)
+
+        consultados.update(novos)
+        tabela = [consultados[str(projeto)] for projeto in projetos]
 
         colunas = [
                 'Projeto', 
@@ -161,6 +185,7 @@ def atualiza_base():
 
         df = pd.DataFrame(tabela, columns=colunas).fillna("")
         GS_SERVICE.sobrescreve_planilha(url=sh.MANUT_POSTAGEM, aba='BASE_GEOEX', df=df, input_option='USER_ENTERED')
+        progresso.limpar()
 
 
     except Exception as e:

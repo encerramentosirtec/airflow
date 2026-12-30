@@ -24,6 +24,7 @@ class Bots:
         self.cred_path = cred_path
         self.GS_SERVICE = gspread.service_account(filename=os.path.join(self.PATH, cred_path))
         self.br_tz = timezone("Brazil/East")
+        self.arquivo_ids = os.path.join(self.PATH, 'downloads', 'hro_projeto_ids.json')
 
         self.url_geo = 'Cadastro/ConsultarProjeto/Item'
         self.url_pasta = 'ConsultarProjeto/EnvioPasta/Itens'
@@ -166,6 +167,20 @@ class Bots:
         ws.update(range_name='M2', values=valores2, value_input_option='USER_ENTERED')
     
 
+    # ProjetoId dos projetos do HRO já consultados hoje: a DAG roda 24 vezes por dia e o id não muda
+    def _ids_de_hoje(self):
+        try:
+            with open(self.arquivo_ids) as f:
+                guardado = json.load(f)
+            return guardado['ids'] if guardado['dia'] == str(datetime.date.today()) else {}
+        except (OSError, ValueError, KeyError):
+            return {}
+
+    def _guardar_ids(self, ids):
+        with open(self.arquivo_ids + '.tmp', 'w') as f:
+            json.dump({'dia': str(datetime.date.today()), 'ids': ids}, f)
+        os.replace(self.arquivo_ids + '.tmp', self.arquivo_ids)
+
     # Relatório HRO
     def relatorio(self):
         # Projetos da aba Infos, coluna E (a partir da linha 2)
@@ -182,22 +197,28 @@ class Bots:
         if not projetos:
             raise Exception('Nenhum projeto na coluna E da aba Infos.')
 
-        # ProjetoId de cada projeto no Geoex
-        itens = []
+        # ProjetoId de cada projeto no Geoex: consulta só os que ainda não foram consultados hoje
+        ids = self._ids_de_hoje()
+        faltam = [p for p in projetos if p not in ids]
+        print(f'{len(projetos) - len(faltam)} projetos já consultados hoje, {len(faltam)} a consultar')
         sem_acesso = []
-        for n, projeto in enumerate(projetos, 1):
-            info = self.geoex.consultar_projeto(projeto)
-            if info['sucess'] and info['data']:
-                itens.append((info['data']['ProjetoId'], projeto))
-                print(f'{n}/{len(projetos)}: {projeto} -> {itens[-1][0]}')
-            elif info['sucess'] or info['status_code'] in (400, 404):
-                # o Geoex respondeu, mas não libera este projeto (ex.: não direcionado para a Sirtec no SAP).
-                # Ele fica fora do relatório e os outros seguem; volta sozinho quando for liberado
-                sem_acesso.append(projeto)
-                print(f'{n}/{len(projetos)}: {projeto} SEM ACESSO: {info["data"] or "projeto não encontrado"}')
-            else:
-                # cookie vencido, limite de consultas, Geoex fora do ar: não é problema do projeto
-                raise Exception(f'Falha ao consultar {projeto} no Geoex: {info}')
+        try:
+            for n, projeto in enumerate(faltam, 1):
+                info = self.geoex.consultar_projeto(projeto)
+                if info['sucess'] and info['data']:
+                    ids[projeto] = info['data']['ProjetoId']
+                    print(f'{n}/{len(faltam)}: {projeto} -> {ids[projeto]}')
+                elif info['sucess'] or info['status_code'] in (400, 404):
+                    # o Geoex respondeu, mas não libera este projeto (ex.: não direcionado para a Sirtec no SAP).
+                    # Ele fica fora do relatório e os outros seguem; é consultado de novo na próxima execução
+                    sem_acesso.append(projeto)
+                    print(f'{n}/{len(faltam)}: {projeto} SEM ACESSO: {info["data"] or "projeto não encontrado"}')
+                else:
+                    # cookie vencido, limite de consultas, Geoex fora do ar: não é problema do projeto
+                    raise Exception(f'Falha ao consultar {projeto} no Geoex: {info}')
+        finally:
+            self._guardar_ids(ids)            # mesmo com erro no meio: a nova tentativa aproveita
+        itens = [(ids[p], p) for p in projetos if p in ids]
 
         if sem_acesso:
             print(f'ATENÇÃO: {len(sem_acesso)} projeto(s) fora do relatório: {", ".join(sem_acesso)}')
@@ -210,6 +231,7 @@ class Bots:
         if download['sucess']:
             print('Download concluido.')
         else:
+            self._guardar_ids({})             # na dúvida, a nova tentativa consulta tudo de novo
             raise Exception(
                 f"""
                 Falha ao baixar csv.
