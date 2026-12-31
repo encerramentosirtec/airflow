@@ -1,18 +1,22 @@
 """Geração do id de relatórios do Geoex (campo "Relatorio" do Relatorio/Agendar).
 
 O Geoex codifica a configuração do relatório assim: JSON -> troca de caracteres -> base64.
-Aqui só trocamos os trechos que variam (datas), mantendo o resto do modelo copiado do site.
+Reservas e HRO por projeto partem de um modelo copiado do site e trocam só o que varia.
+Os demais relatórios são montados por inteiro, a partir dos filtros escritos aqui.
 """
 import base64
+import json
 from datetime import date, timedelta
 
-# Troca de caracteres usada pelo Geoex (só os necessários para datas e projetos)
-CIFRA = {'0': 'n', '1': 'D', '2': ']', '3': '|', '4': 'o', '5': 'W',
-         '6': '7', '7': '(', '8': 'i', '9': '&', '-': '"', '/': '3',
-         'T': 'I', ':': 'P', '.': 's', 'Z': '$', ' ': ' ', 'B': 'Y', ',': 'l'}
+# Troca de caracteres usada pelo Geoex: cada caractere da 1ª linha vira o de mesma posição na 2ª
+CIFRA = dict(zip(' ",-./0123456789:>ABCDEFGHIJLMNOPQRSTUVXZ[]abcdefghijlmnoprstuvx{}ÁÃÇÉÊÍÓÕçóõ',
+                 ' gl"s3nD]|oW7(i&PSrYh_LdAyV{;[XH#+B@I8^U$/ftK`\'4-m<a)EveTOqJu}!C2>ÁÃÇÉÊÍÓÕçóõ'))
 
 
 def cifrar(texto):
+    faltam = sorted(set(texto) - set(CIFRA))
+    if faltam:
+        raise ValueError(f'caracteres sem correspondência conhecida no Geoex: {faltam}')
     return ''.join(CIFRA[c] for c in texto)
 
 
@@ -94,3 +98,124 @@ def id_relatorio_hro(projetos, modelo=MODELO_HRO_NOTA_COMERCIAL):
 
     texto = texto[:ini_ids] + ids + texto[fim_ids:ini_nomes] + nomes + texto[fim_nomes:]
     return base64.b64encode(texto.encode('utf-8')).decode()
+
+
+# ---------------------------------------------------------------------------
+# Relatórios da Manutenção, Pedidos criados e Rejeições
+# Filtros iguais aos dos ids da planilha id_relatorios_geoex em 31/12/2026.
+# O que filtra de verdade é "Parametros"; "Filtros" é só o texto que o site mostra.
+# ---------------------------------------------------------------------------
+UNIDADES_TODAS = (
+    '118,159,157,221,46,219,220,38,35,36,382,380,383,37,39,40,385,222,224,223,294,293,316,317,321,322,'
+    '323,324,326,327,328,332,334,337,338,339,340,341,344,345,346,347,350,353,354,355,356,357,351,139,211,'
+    '140,130,144,366,367,359,212,214,128,215,123,136,213,143,121,154,152,25,217,117,295,47,50,297,149,'
+    '296,153,318,319,320,325,329,330,331,333,335,336,342,343,348,349,352,358,360,138,2,146,137,5,10,131,'
+    '13,14,15,11,12,129,8,132,9,134,142,6,7,20,26,27,147,124,19,120,21,119,145,23,3,4,22,141,135,17,127,'
+    '16,126,125,1,24,18,122,225,45,303,301,302,300,299,298,307,48,305,290,306,304,291,49,151,150,308,158,'
+    '156,155,42,43,44,232,233,234'
+)
+
+# UTDs do Sudoeste e do Oeste, na ordem dos códigos em UNIDADES_HRO
+UNIDADES_HRO = '3,4,22,141,135,17,127,16,126,125,1,24,18,122'
+UTDS_HRO = {
+    'CENTRO OESTE': ['IRECÊ', 'ITABERABA', 'JEQUIÉ', 'LIVRAMENTO', 'SEABRA'],
+    'OESTE': ['BARREIRAS', 'IBOTIRAMA', 'LAPA', 'LUIS EDUARDO', 'SANTA MARIA'],
+    'SUDOESTE': ['BRUMADO', 'CONQUISTA', 'GUANAMBI', 'ITAPETINGA'],
+}
+
+EMPRESA = {'Empresas': '70'}         # SIRTEC/SINO
+FIRMA = {'Firma': 'NEOENERGIA - COELBA', 'Firmas': 1, 'FirmaId': 1}
+
+
+def periodo_120_dias(hoje=None):
+    """Janela de 120 dias que termina amanhã, para o dia de hoje entrar inteiro.
+    É o mesmo tamanho usado nos ids da planilha (02/09 a 31/12)."""
+    fim = (hoje or date.today()) + timedelta(days=1)
+    return fim - timedelta(days=120), fim
+
+
+def gerar_id(relatorio, parametros, filtros, modulo, nome):
+    config = {
+        'Relatorio': relatorio,
+        'Parametros': parametros,
+        'Filtros': [{'Nome': n, 'Valor': v} for n, v in filtros.items()],
+        'Modulo': modulo,
+        'Nome': nome,
+        'ExtensaoId': 3,             # csv
+    }
+    texto = json.dumps(config, ensure_ascii=False, separators=(',', ':'))
+    return base64.b64encode(cifrar(texto).encode('utf-8')).decode()
+
+
+def _datas(tipo, inicio, fim):
+    return {'DataTipo': tipo, 'DataInicio': _iso(inicio), 'DataFim': _iso(fim)}
+
+
+def _id_postagens(relatorio, nome, status, status_texto, data_tipo, data_texto, inicio, fim):
+    return gerar_id(
+        relatorio,
+        {'Postagens': '', 'Status': status, 'TiposObras': '', **_datas(data_tipo, inicio, fim),
+         'Unidades': UNIDADES_TODAS, **EMPRESA, 'FabricasConcretos': '',
+         'ValorProjetoMinimo': None, 'ValorProjetoMaximo': None, **FIRMA},
+        {'TIPO DE POSTAGEM': '', 'STATUS': status_texto, 'TIPO DE OBRA': '', 'PERÍODO - TIPO': data_texto,
+         'PERÍODO': _texto_periodo(inicio, fim), 'UNIDADE': '', 'EMPRESA': 'SIRTEC/SINO', 'LOCALIDADE': '',
+         'ETIQUETA': '', 'FABRICA DE CONCRETO': '', 'VALOR MÍNIMO DO PROJETO': None, 'VALOR MÁXIMO DO PROJETO': None},
+        'EncerramentoContabil', nome)
+
+
+def id_relatorio_medicoes(inicio, fim):
+    """Acompanhamento - Detalhado: todos os status, pela data da postagem."""
+    return _id_postagens(
+        'PostagensMedicoes/Detalhado', 'Relatório - Acompanhamento - Detalhado', '1,2,3,4,5,6',
+        'PARA RECEPCIONAR, PARA ATESTAR, PARA VALIDAR, VALIDADO, PEDIDOS CRIADOS, REJEITADOS', 1, 'POSTAGEM', inicio, fim)
+
+
+def id_relatorio_pedidos_criados(inicio, fim):
+    """Acompanhamento - Consulta: só pedidos criados, pela data de criação do pedido."""
+    return _id_postagens(
+        'PostagensMedicoes/Consulta', 'Relatório - Acompanhamento - Consulta', '5',
+        'PEDIDOS CRIADOS', 5, 'PEDIDOS CRIADOS', inicio, fim)
+
+
+def id_relatorio_envio_pastas(inicio, fim):
+    """Envio de pastas - Consulta, pela data da solicitação."""
+    return gerar_id(
+        'EnvioPastas/Consulta',
+        {'Status': '106,1,35,32,31,30', 'Todos': False, 'TiposObras': '', **_datas(1, inicio, fim),
+         'Unidades': UNIDADES_TODAS, **EMPRESA, **FIRMA},
+        {'STATUS': 'ENVIAR, CRIADO, VALIDADO, REJEITADO, ACEITO COM RESTRIÇÕES, ACEITO', 'TODOS': 'NÃO',
+         'TIPO DE OBRA': '', 'PERÍODO STATUS ACEITO - TIPO': 'SOLICITAÇÃO',
+         'PERÍODO STATUS ACEITO': _texto_periodo(inicio, fim), 'UNIDADE': '', 'EMPRESA': 'SIRTEC/SINO',
+         'ETIQUETA': '', 'USUÁRIO': ''},
+        'EncerramentoContabil', 'Acomp - Envio de pastas - Consulta')
+
+
+def _id_hro_periodo(tipo, tipo_texto, inicio, fim):
+    unidades = ', '.join(f'SUP COEL - OPERAÇÃO SUDOESTE OESTE -> DEP COEL - OPER {dep} -> UTD {utd}'
+                         for dep, utds in UTDS_HRO.items() for utd in utds)
+    return gerar_id(
+        'HubRegistroOperacional/Consulta',
+        {'TipoProcesso': tipo, 'StatusProcesso': '', 'StatusHRO': '', 'Projetos': '', **_datas(1, inicio, fim),
+         'Unidades': UNIDADES_HRO, **EMPRESA, **FIRMA},
+        {'PERÍODO - TIPO': 'PROCESSO CRIADO', 'PERÍODO': _texto_periodo(inicio, fim), 'UNIDADE': unidades,
+         'EMPRESA': 'SIRTEC/SINO', 'GRUPOS': '', 'USUÁRIO': '', 'TIPO PROJETO': tipo_texto, 'STATUS HRO': '',
+         'STATUS PROCESSO': '', 'PROJETOS': ''},
+        'QARegistroOperacional', 'Processos com HRO - Consulta')
+
+
+def id_relatorio_hro_ocorrencias(inicio, fim):
+    return _id_hro_periodo(1, 'OCORRÊNCIA', inicio, fim)
+
+
+def id_relatorio_hro_projeto_filho(inicio, fim):
+    return _id_hro_periodo(2, 'PROJETO FILHO', inicio, fim)
+
+
+def id_relatorio_rejeicoes():
+    """Envio de pastas - Inconformidades: tudo o que está rejeitado, sem período."""
+    return gerar_id(
+        'EnvioPastas/Inconformidades',
+        {**FIRMA, 'Unidades': UNIDADES_TODAS, 'TiposObras': '', **EMPRESA, 'Status': '32', 'Todos': False},
+        {'STATUS': 'REJEITADO', 'TODOS': 'NÃO', 'TIPO DE OBRA': '', 'UNIDADE': '', 'EMPRESA': 'SIRTEC/SINO',
+         'ETIQUETA': '', 'USUÁRIO': ''},
+        'EncerramentoContabil', 'Acomp - Envio de pastas - Inconformidades')

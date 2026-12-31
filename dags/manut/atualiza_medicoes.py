@@ -16,12 +16,11 @@ sys.path.insert(0, PATH)
 import src.spreadsheets as sh  # Arquivo contendo link de todas as planilhas
 
 from src.geoex import Geoex # Objeto para interagir com o Geoex
+from src.geoex_relatorio_id import id_relatorio_medicoes, periodo_120_dias
 GEOEX = Geoex(cookie_file='cookie_hugo.json')
 
 from src.google_sheets import GoogleSheets # Objeto para interagir com as planilhas google
 GS_SERVICE = GoogleSheets(credentials='causal_scarab.json')
-
-ID_RELATORIOS = GS_SERVICE.le_planilha(url=sh.ID_RELATORIOS, aba='id_relatorios_geoex') # PLanilha contendo Id dos relatórios baixados no Geoex
 
 CLIENT_BIGQUERY = bigquery.Client.from_service_account_json(os.path.join(PATH, 'assets/auth_google/sirtec-bot.json'))
 
@@ -30,7 +29,9 @@ LOG_TABLE = cfg.log_table
 
 
 def baixar_arquivo_geoex():
-    id_relatorio = ID_RELATORIOS.loc[0].ID
+    inicio, fim = periodo_120_dias()
+    print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
+    id_relatorio = id_relatorio_medicoes(inicio, fim)
 
     download = GEOEX.baixar_relatorio(id_relatorio, name='Geoex - Relatório - Acompanhamento - Detalhado')
 

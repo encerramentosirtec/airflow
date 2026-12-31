@@ -15,21 +15,23 @@ sys.path.insert(0, PATH)
 import src.spreadsheets as sh
 
 from src.geoex import Geoex
+from src.geoex_relatorio_id import id_relatorio_pedidos_criados, periodo_120_dias
 GEOEX = Geoex('cookie_hugo.json')
 
 
 from src.google_sheets import GoogleSheets # Objeto para interagir com as planilhas google
 GS_SERVICE = GoogleSheets(credentials='causal_scarab.json')
 
-ID_RELATORIOS = GS_SERVICE.le_planilha(url='https://docs.google.com/spreadsheets/d/1VFxxABMX1WQDbYFll2nO5CEp2FGuNpIqTMftncVRpic/edit', aba='id_relatorios_geoex') # Planilha contendo Id dos relatórios baixados no Geoex
 
 
 
 def atualiza_pedidos_criados():
-    id_relatorio = ID_RELATORIOS.query("Relatório == 'Pedidos criados'")['ID'].values[0]
+    inicio, fim = periodo_120_dias()
+    print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
+    id_relatorio = id_relatorio_pedidos_criados(inicio, fim)
     arquivo = GEOEX.baixar_relatorio(id_relatorio, name='Pedidos criados')
     
-    if arquivo:
+    if arquivo['sucess']:
         df_pedidos = pd.read_csv(os.path.join(PATH, 'downloads/Pedidos criados.csv'), encoding='ISO-8859-1', sep=';', dtype=str)
         pedidos_criados = []
 
@@ -44,7 +46,7 @@ def atualiza_pedidos_criados():
         print(att)
 
     else:
-        raise('Erro ao baixar o relatório')
+        raise Exception(f"Erro ao baixar o relatório: {arquivo['status_code']} {arquivo['data']}")
 
 
 

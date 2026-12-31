@@ -28,7 +28,8 @@ GS_SERVICE = GoogleSheets(credentials='causal_scarab.json')
 from src.google_drive import GoogleDrive
 DRIVE = GoogleDrive()
 
-ID_RELATORIOS = GS_SERVICE.le_planilha(url=sh.ID_RELATORIOS, aba='id_relatorios_geoex') # PLanilha contendo Id dos relatórios baixados no Geoex
+from src.geoex_relatorio_id import (id_relatorio_envio_pastas, id_relatorio_hro_ocorrencias, id_relatorio_hro_projeto_filho,
+                                    id_relatorio_medicoes, periodo_120_dias)
 
 
 
@@ -42,7 +43,9 @@ def atualizar_base_medicoes():
         'MRJ': 'E. Rejeitada'
     }
 
-    id_relatorio = ID_RELATORIOS.loc[0].ID
+    inicio, fim = periodo_120_dias()
+    print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
+    id_relatorio = id_relatorio_medicoes(inicio, fim)
     download = GEOEX.baixar_relatorio(id_relatorio, name='Geoex - Relatório - Acompanhamento - Detalhado')
     if download['sucess']:
         try:
@@ -98,9 +101,9 @@ def atualizar_base_medicoes():
      
 
 def atualizar_base_hro():
-    id_relatorios = []
-    id_relatorios.append(ID_RELATORIOS.loc[3].ID)
-    id_relatorios.append(ID_RELATORIOS.loc[5].ID)
+    inicio, fim = periodo_120_dias()
+    print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
+    id_relatorios = [id_relatorio_hro_ocorrencias(inicio, fim), id_relatorio_hro_projeto_filho(inicio, fim)]
     df_att = pd.DataFrame()
 
     for id in id_relatorios:
@@ -179,8 +182,9 @@ def atualizar_base_hro():
 
 
 def atualizar_base_envio_pastas_consulta():
-    # Consulta id do relatorio
-    id_relatorio = ID_RELATORIOS.loc[1].ID
+    inicio, fim = periodo_120_dias()
+    print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
+    id_relatorio = id_relatorio_envio_pastas(inicio, fim)
 
     download = GEOEX.baixar_relatorio(id_relatorio, name='Geoex - Acomp - Envio de pastas - Consulta')
 

@@ -15,12 +15,11 @@ sys.path.insert(0, PATH)
 import src.spreadsheets as sh  # Arquivo contendo link de todas as planilhas
 
 from src.geoex import Geoex # Objeto para interagir com o Geoex
+from src.geoex_relatorio_id import id_relatorio_hro_ocorrencias, id_relatorio_hro_projeto_filho, periodo_120_dias
 GEOEX = Geoex(cookie_file='cookie_hugo.json')
 
 from src.google_sheets import GoogleSheets # Objeto para interagir com as planilhas google
 GS_SERVICE = GoogleSheets(credentials='causal_scarab.json')
-
-ID_RELATORIOS = GS_SERVICE.le_planilha(url=sh.ID_RELATORIOS, aba='id_relatorios_geoex') # PLanilha contendo Id dos relatórios baixados no Geoex
 
 CLIENT_BIGQUERY = bigquery.Client.from_service_account_json(os.path.join(PATH, 'assets/auth_google/sirtec-bot.json'))
 
@@ -28,9 +27,11 @@ from src.config import configs as cfg
 LOG_TABLE = cfg.log_table
 
 def baixar_arquivo_geoex():
+    inicio, fim = periodo_120_dias()
+    print(f'Período do relatório: {inicio:%d/%m/%Y} a {fim:%d/%m/%Y}')
     id_relatorios = []
-    id_relatorios.append([ID_RELATORIOS.loc[3].ID, 'Geoex - Processos com HRO - Consulta - Ocorrências'])
-    id_relatorios.append([ID_RELATORIOS.loc[5].ID, 'Geoex - Processos com HRO - Consulta - Projeto filho'])
+    id_relatorios.append([id_relatorio_hro_ocorrencias(inicio, fim), 'Geoex - Processos com HRO - Consulta - Ocorrências'])
+    id_relatorios.append([id_relatorio_hro_projeto_filho(inicio, fim), 'Geoex - Processos com HRO - Consulta - Projeto filho'])
 
     for id in id_relatorios:
         download = GEOEX.baixar_relatorio(id[0], name=id[1], file_path='downloads/hros')
